@@ -1,48 +1,84 @@
 # Routing MoE
 
-## High Level Summary
+## High-Level Summary
 
-- E2E MoE solution that can handle complex permutation of routing use cases.
-- Leverages "Functional Core, Imperative Shell" design pattern.
-  - Abstracts away complex memory transfer logic from core computational logic.
-  - Maximizes extensibility of supporting complex data transfer strategy.
-- Provides helper functions for any data movement happening outside of gmm.
+- E2E MoE solution that can handle complex permutations of routing use cases.
+- Leverages the "Functional Core, Imperative Shell" design pattern.
+  - Abstracts complex memory transfer logic away from core computational logic.
+  - Maximizes extensibility to support complex data transfer strategies.
+- Provides helper functions for any data movement happening outside gmm.
 
-## Status
+## Features
 
-- Fully supports in-kernel random local HBM read/write.
-- Provides basic compiler based helper functions.
+- `gmm/kernel.py`: Overlaps gather/scatter DMA descriptor compute with matmul.
+  - Supports optional remote scatter and quantized gather/scatter.
+  - Supports subchannel-quantized weights and dynamic activation quantization.
+  - Fuses gate/up, activation, and down projections when tiled weights fit in VMEM.
+- `combine/kernel.py`: Performs top-k reduction and layout unpacking.
+  - Supports ragged reduction and optional per-lane dequantization.
+- `pack/kernel.py`: Performs layout conversion for efficient per-row DMA.
+  - Supports optional subchannel-quantization.
+- All kernels provide heuristics to find optimal tiling configurations at compile time.
+- Exposes a Tokamax op wrapper in `adaptor/` for benchmarking, autotuning, and XLA fallback.
 
 ## Roadmap
 
-- Replace compiler based helper functions with more efficient kernels.
-- Support in-kernel random remote HBM read/write to hide collective behind compute.
-- Support FP8 remote HBM read/write to minimize penalty of pre-topk reduce collective.
-- Support up and down fusion to increase arithmetic intensity.
-- Support subchannel quantized weight and bias.
-- Support calculating near-optimal routing strategy at compile time for good OOTB experience.
+- More exhaustive compile-time heuristics for near-optimal OOTB strategies.
+- Optimizations for low-batch decode.
 
 ## Folder Structure
 
 ```text
 routing_moe/
+├── adaptor/
+│   ├── api.py: Tokamax functional API and backend dispatch.
+│   ├── arg_specs.py: Benchmark and autotuning argument specs.
+│   ├── base.py: Tokamax `RoutingMoe` op base class.
+│   ├── pallas_mosaic_tpu.py: Mosaic TPU op implementation and autotuning config.
+│   └── reference.py: Unsharded XLA reference implementation.
+├── combine/
+│   └── kernel.py: Handles top-k reduction and compact -> large relayout.
 ├── common/
-│   ├── arg.py: Spec and wrapper of inputs for communicating between modules.
-│   └── layout_util.py: Utility for compact and large layout transformation.
+│   ├── arg.py: PyTree wrappers pairing tensor data with static specs.
+│   ├── dataclass_util.py: Invariant decorators for unresolved/resolved classes.
+│   ├── extended_tpu_info.py: Extended TPU hardware info, budgets, and capabilities.
+│   ├── layout_util.py: Utility for compact and large layout transformation.
+│   ├── out_format.py: Target representation formats for kernel outputs.
+│   ├── quant_util.py: Dynamic activation quantization helpers.
+│   └── spec.py: Static specs of materialized kernel inputs and outputs.
 ├── gmm/
 │   ├── compute.py: Stateless matrix multiplication logic.
-│   ├── config.py: Compile time static configuration object.
-│   ├── kernel.py: gmm entry point that expects compact layout for activations.
+│   ├── config.py: Compile-time static configuration object.
+│   ├── kernel.py: GMM entry point expecting a compact layout for activations.
 │   ├── memory_ref.py: Memory module that handles buffer management and DMA.
-│   ├── metadata.py: Dynamic per-step metadata consumed by pipeline and memory module.
-│   ├── plan.py: Tunable parameters for kernel execution that has no impact on outputs.
-│   └── pipeline.py: Main Orchestrator for stateful DMA and stateless compute.
-├── io_relayout/
-│   ├── input_pack.py: Handles large -> compact layout transformation.
-│   └── output_reduce.py: Handles topk reduce and compact -> large transformation.
+│   ├── metadata.py: Per-step metadata for pipeline and memory modules.
+│   ├── pipeline.py: Main orchestrator for stateful DMA and stateless compute.
+│   ├── plan.py: Tunable execution parameters with no impact on outputs.
+│   └── spec.py: Validated problem specification of the routing GMM kernel.
 ├── layer/
-│   └── wrapper.py: MoE entry point that accepts activation and router output.
+│   ├── config.py: Compile-time static configuration object for the MoE layer.
+│   ├── modular.py: Modular MoE entry point for pre-computed top-k routing.
+│   ├── monolithic.py: Monolithic MoE entry point computing routing + MoE.
+│   └── plan.py: Tunable MoE execution parameters with no impact on outputs.
+├── pack/
+│   ├── config.py: Compile-time static configuration object for input_pack.
+│   ├── kernel.py: Handles large -> compact layout transformation.
+│   ├── plan.py: Tunable input_pack execution parameters and heuristics.
+│   └── spec.py: Validated problem specification of the input_pack kernel.
 └── test/
-    ├── gmm_test.py: Standalone test for grouped matrix multiplication.
-    └── wrapper_test.py: A test for entire single MoE layer.
+    ├── ast/
+    │   ├── ast_test_lib.py: Shared source discovery and AST helpers.
+    │   └── *_unit_test.py: Repo-wide static AST invariant checks.
+    ├── helper/
+    │   ├── helper_shapes.py: Static model configs (dims, experts, top-k).
+    │   ├── helper_cases.py: Serving-time cases (model config + token/shard).
+    │   ├── helper_inputs.py: Shared input and routing tensor generators.
+    │   ├── helper_reference.py: Pure-XLA reference implementations.
+    │   ├── helper_util.py: Feature-support checks and benchmarking helpers.
+    │   └── *_unit_test.py: Unit tests for shared test helpers.
+    └── {adaptor, combine, common, gmm, layer, pack}/
+        ├── *_test_lib.py: Case generation and reference validation helpers.
+        ├── *_unit_test.py: Synthetic edge-case and stress tests.
+        ├── *_prod_test.py: Production model shapes and benchmarks.
+        └── *_test.py: Block-scaled and Tokamax op interface/parity tests.
 ```

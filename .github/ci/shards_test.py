@@ -12,25 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Tests for `shards.py`.
-
-Mostly about what happens when someone edits a test file and forgets to edit
-the shard table: the checks exist to turn that into a failed `build-matrix`
-job instead of a test that quietly stops running.
-
-Stdlib `unittest`, no third-party imports.
-
-  python3 -m unittest discover -s .github/ci -p '*_test.py'
-"""
+"""Tests for `shards.py`: table consistency, matrix generation, and selection."""
 
 from __future__ import annotations
 
+import ast
 import collections
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 import contextlib
 import io
 import os
+import re
 import shlex
+import subprocess
 import tempfile
 import textwrap
 from typing import NoReturn
@@ -40,16 +34,15 @@ from unittest import mock
 import deps
 import shards
 
-# Two private names, aliased once rather than reached for at each use: the
-# catch-all shard's key, and the glob helper the coverage checks are defined
-# in terms of.
 # pylint: disable=protected-access
 CATCH_ALL = shards._CATCH_ALL_SHARD
+assigns_shards = shards._assigns_shards
 matches = shards._matches
+split_shards_table = shards._split_shards_table
 # pylint: enable=protected-access
 
 
-# A fake tree. `base_test.py` is the file split by node ID.
+# Fake tree with base_test.py split by node ID.
 FILES = (
     'pkg/base_test.py',
     'pkg/api_test.py',
@@ -63,20 +56,20 @@ def is_noise(error: str, noise: Iterable[str]) -> bool:
   """Returns whether an error is about the fixture, not the case under test.
 
   Args:
-    error: One string from `check_consistency`.
-    noise: Substrings that mark an error as being about the fixture.
+    error: Error string from `check_consistency`.
+    noise: Substrings that mark an error as fixture-related.
 
   Returns:
-    True if `error` contains any of them.
+    True if `error` contains any of `noise`.
   """
   return any(n in error for n in noise)
 
 
 def raise_on_read(path: str) -> NoReturn:
-  """Stands in for `class_reader` where it must not be called.
+  """Stands in for class_reader where it must not be called.
 
   Args:
-    path: The file `check_consistency` tried to read.
+    path: File path `check_consistency` attempted to read.
 
   Raises:
     AssertionError: Always.
@@ -90,29 +83,23 @@ def check(
     classes: Mapping[str, list[str]] | None = None,
     pyproject: str | None = None,
 ) -> list[str]:
-  """Runs `check_consistency` over a fake tree.
+  """Runs `check_consistency` over a fake tree, filtering fixture noise.
 
   Args:
-    shard_map: Shard name to either a full spec or, for the common case, just
-      its `paths`.
-    files: The fake tree, defaulting to `FILES`.
-    classes: File to its class names, standing in for the AST reader. Defaults
-      to `CLASSES`.
-    pyproject: Path to pyproject.toml to verify JAX floor against, or None.
+    shard_map: Shard name to either a full spec or just its paths.
+    files: Fake tree files, defaulting to FILES.
+    classes: Mapping from file to declared test class names, or None.
+    pyproject: Path to pyproject.toml to check JAX floor, or None.
 
   Returns:
-    The errors, minus the ones the fake tree provokes about itself.
+    Filtered error strings from `check_consistency`.
   """
   spec = {
       n: dict(p) if isinstance(p, dict) else dict(paths=p)
       for n, p in shard_map.items()
   }
   ignored = matches(files, shards.IGNORED_GLOBS)
-  # `list(...)` is redundant at runtime -- `check_consistency` returns a list.
-  # It is here because `import shards` is a sibling import that resolves only
-  # when this file is run from `.github/ci`, so a type checker rooted at the
-  # repo sees the call as untyped and reports the comprehension below as
-  # possibly unbound. Wrapping pins the type without a suppression comment.
+  # list() pins the return type when type-checked without .github/ci in path.
   errors = list(
       shards.check_consistency(
           spec,
@@ -123,15 +110,13 @@ def check(
           pyproject=pyproject,
       )
   )
-  # Errors about the fake tree rather than about the case under test: the
-  # fixtures use short names like `s1`, so the theme rule has its own tests
-  # below rather than firing in every one of these.
+  # Filter out theme and excluded-test errors provoked by fixture names.
   noise = ('EXCLUDED_TESTS', 'no theme in THEMES')
   return [e for e in errors if not is_noise(e, noise)]
 
 
 class NodeIdSplitTest(unittest.TestCase):
-  """The failure the node-ID split introduces, and the ones it must not."""
+  """Tests for splitting test files across shards by node ID."""
 
   FULL = {
       's1': ('pkg/base_test.py::MaskTest', 'pkg/base_test.py::DpaTest'),
@@ -143,9 +128,6 @@ class NodeIdSplitTest(unittest.TestCase):
     self.assertEqual(check(self.FULL), [])
 
   def test_new_class_in_a_split_file_is_caught(self) -> None:
-    # The whole reason `declared_test_classes` exists. Every path in the table
-    # is still valid and the file is still covered; without this check the new
-    # class simply never runs.
     classes = {'pkg/base_test.py': [*CLASSES['pkg/base_test.py'], 'NewTest']}
     errors = check(self.FULL, classes=classes)
     self.assertEqual(len(errors), 1, errors)
@@ -184,8 +166,6 @@ class NodeIdSplitTest(unittest.TestCase):
     self.assertIn('run by more than one shard', ' '.join(errors))
 
   def test_unsplit_file_never_reads_source(self) -> None:
-    # `class_reader` would raise on a file it does not know. Calling it for an
-    # unsplit file would be a needless read of every test file in the repo.
     shards.check_consistency(
         {
             's': dict(
@@ -204,11 +184,9 @@ class NodeIdSplitTest(unittest.TestCase):
 
 
 class ShardTableTest(unittest.TestCase):
-  """Editing the table itself."""
+  """Tests for shard table validation and matrix entry generation."""
 
   def test_new_test_file_lands_in_the_catch_all(self) -> None:
-    # Adding a test without touching SHARDS is not fatal: it runs, visibly,
-    # in the catch-all. This is what makes "add an op" a one-line change.
     table = {
         's1': dict(paths=('pkg/api_test.py',)),
         CATCH_ALL: dict(paths=None),
@@ -221,8 +199,7 @@ class ShardTableTest(unittest.TestCase):
     self.assertIn(CATCH_ALL, resolved)
 
   def test_empty_catch_all_is_dropped_not_emitted(self) -> None:
-    # An empty `paths` would reach the workflow as no arguments, and pytest
-    # with no arguments collects the whole repository.
+    # An empty catch-all is omitted so pytest is not called without paths.
     table = {'s1': dict(paths=FILES[:3]), CATCH_ALL: dict(paths=None)}
     with mock.patch.dict(shards.SHARDS, table, clear=True):
       resolved, catch_all, _, _ = shards.resolve_shards(FILES)
@@ -250,9 +227,7 @@ class ShardTableTest(unittest.TestCase):
     self.assertIn('test files no shard runs', ' '.join(errors))
 
   def test_leftover_devices_key_is_rejected(self) -> None:
-    # Every shard runs on every runner, so `devices` pins nothing. A stale key
-    # has to fail rather than be ignored, or the table reads as pinned when it
-    # is not.
+    # A stale devices key must fail since runners are matrix-driven.
     errors = check({'s1': dict(paths=FILES[:3], devices=('tpu',))})
     self.assertIn('has a `devices` key', ' '.join(errors))
 
@@ -274,7 +249,6 @@ class ShardTableTest(unittest.TestCase):
   def test_matrix_covers_every_runner_once_per_shard(self) -> None:
     combos = self._jobs_on_latest_jax({'s1': dict(paths=FILES[:2])})
     self.assertCountEqual([c['runner'] for c in combos], list(shards.RUNNERS))
-    # The device is the pip extra the job installs, and comes from `RUNNERS`.
     self.assertCountEqual(
         [c['device'] for c in combos],
         [device for device, _ in shards.RUNNERS.values()],
@@ -282,16 +256,16 @@ class ShardTableTest(unittest.TestCase):
 
 
 class DeclaredTestClassesTest(unittest.TestCase):
-  """The AST reader, which decides what counts as a class needing a shard."""
+  """Tests for AST-based discovery of test classes in a file."""
 
   def classes(self, source: str) -> list[str]:
-    """Reads the classes of a throwaway module.
+    """Returns declared test classes found in dedented source.
 
     Args:
-      source: Module source, dedented before it is written out.
+      source: Python source code string to dedent and write out.
 
     Returns:
-      What `declared_test_classes` finds in it.
+      Test class names found by `declared_test_classes`.
     """
     with tempfile.NamedTemporaryFile(
         'w', suffix='_test.py', delete=False, encoding='utf-8'
@@ -315,8 +289,7 @@ class DeclaredTestClassesTest(unittest.TestCase):
     self.assertEqual(self.classes('class _Helper: pass\n'), [])
 
   def test_private_test_case_is_not_exempt(self) -> None:
-    # pytest collects TestCase subclasses whatever they are called, so a
-    # leading underscore does not stop this one running.
+    # pytest collects TestCase subclasses regardless of leading underscores.
     self.assertEqual(
         self.classes("""
             class _Sneaky(parameterized.TestCase): pass
@@ -326,7 +299,6 @@ class DeclaredTestClassesTest(unittest.TestCase):
     )
 
   def test_class_under_a_backend_guard_counts(self) -> None:
-    # Still a module attribute, so pytest still collects it.
     self.assertEqual(
         self.classes("""
             if backend == 'tpu':
@@ -338,8 +310,6 @@ class DeclaredTestClassesTest(unittest.TestCase):
     )
 
   def test_class_in_a_function_does_not_count(self) -> None:
-    # Not a module attribute, so pytest does not collect it, and flagging it
-    # would be a false positive nothing but a rename could silence.
     self.assertEqual(
         self.classes("""
             def f():
@@ -350,7 +320,7 @@ class DeclaredTestClassesTest(unittest.TestCase):
 
 
 class ThemeTest(unittest.TestCase):
-  """Grouping, which is carried by the shard name."""
+  """Tests for shard theme extraction and ordering."""
 
   def test_theme_is_the_prefix(self) -> None:
     self.assertEqual(shards.shard_theme('attention-base-vjp')[1], 'attention')
@@ -360,8 +330,6 @@ class ThemeTest(unittest.TestCase):
     self.assertEqual(shards.shard_theme('catch-all')[1], 'catch-all')
 
   def test_prefix_must_end_at_a_hyphen(self) -> None:
-    # `opsomething` is not in the `ops` theme. Without this the check would
-    # accept a name that only looks grouped.
     self.assertIsNone(shards.shard_theme('opsomething'))
 
   def test_untethered_name_is_an_error(self) -> None:
@@ -375,7 +343,7 @@ class ThemeTest(unittest.TestCase):
             class_reader=CLASSES.get,
         )
     )
-    self.assertNotIn('no theme', ' '.join(errors))  # filtered by `check`
+    self.assertNotIn('no theme', ' '.join(errors))
     self.assertIn('no theme in THEMES: s1', joined)
 
   def test_order_is_longest_first_across_themes(self) -> None:
@@ -387,13 +355,26 @@ class ThemeTest(unittest.TestCase):
     }
     self.assertEqual(
         [n for n, _ in sorted(table.items(), key=shards.shard_order)],
-        # Unmeasured sorts last overall: absent is not zero.
+        # Unmeasured shards sort by UNMEASURED_MINUTES.
         [
             'attention-slow',
+            'attention-unmeasured',
             'core-utils',
             'attention-fast',
-            'attention-unmeasured',
         ],
+    )
+
+  def test_unmeasured_sorts_as_unmeasured_minutes(self) -> None:
+    table = {
+        'core-longer': dict(paths=(), minutes=shards.UNMEASURED_MINUTES + 1),
+        'core-same': dict(paths=(), minutes=shards.UNMEASURED_MINUTES),
+        'core-shorter': dict(paths=(), minutes=shards.UNMEASURED_MINUTES - 1),
+        'core-unmeasured': dict(paths=()),
+    }
+    self.assertEqual(
+        [n for n, _ in sorted(table.items(), key=shards.shard_order)],
+        # A tie with a measured shard falls through to theme, then name.
+        ['core-longer', 'core-same', 'core-unmeasured', 'core-shorter'],
     )
 
   def test_theme_breaks_ties_between_equal_length_shards(self) -> None:
@@ -604,7 +585,7 @@ class CompatMatrixTest(unittest.TestCase):
 
 
 class CompatBinTest(unittest.TestCase):
-  """Packing shards into compat bins, against a made-up table."""
+  """Tests for packing shards into compatibility bins."""
 
   def bins(self, **sizes: float | None) -> list[list[str]]:
     table = {
@@ -629,8 +610,7 @@ class CompatBinTest(unittest.TestCase):
       self.assertLessEqual(sum(sizes[n] for n in names), 20)
 
   def test_an_unmeasured_shard_runs_alone(self) -> None:
-    # Absent is an unknown, not a zero: sharing a bin, it could be the job
-    # that sets the compat wall clock.
+    # Unmeasured shards run alone to prevent unknown runtime overruns.
     with mock.patch.object(shards, 'COMPAT_BIN_MINUTES', 20):
       bins = self.bins(unknown=None, a=1, b=1)
     self.assertIn(['unknown'], bins)
@@ -721,7 +701,7 @@ class JaxConsistencyTest(unittest.TestCase):
 
 
 class RealRepositoryTest(unittest.TestCase):
-  """The table as it actually is, which is what CI runs."""
+  """Tests validating the repository's actual SHARDS table."""
 
   def test_check_passes(self) -> None:
     files = shards.all_test_files()
@@ -731,10 +711,7 @@ class RealRepositoryTest(unittest.TestCase):
     )
 
   def test_a_new_test_file_needs_no_edit_to_run(self) -> None:
-    # Deliberately not `assertEqual(catch_all, [])`. The catch-all being empty
-    # is the goal, but asserting it here would turn "added a test file" into a
-    # red build, which is the opposite of what the catch-all is for. `check`
-    # and `matrix` both print its contents; that is the visibility.
+    # Catch-all receives new test files so adding a test does not break CI.
     files = [*shards.all_test_files(), 'tokamax/_src/ops/new_thing_test.py']
     resolved, catch_all, excluded, ignored = shards.resolve_shards(files)
     self.assertIn('tokamax/_src/ops/new_thing_test.py', catch_all)
@@ -751,20 +728,14 @@ class RealRepositoryTest(unittest.TestCase):
       self.assertTrue(combo['test_paths'], combo)
 
   def test_whole_matrix_fits_githubs_job_limit(self) -> None:
-    # GitHub caps one job's matrix at 256 entries; a matrix past it fails to
-    # start rather than running a subset.
+    # GitHub Actions limits matrix jobs to 256.
     resolved, *_ = shards.resolve_shards()
     self.assertLessEqual(len(shards.build_matrix(resolved)), 256)
     self.assertLessEqual(len(shards.build_compat_matrix(resolved)), 256)
 
 
 class SelectionTest(unittest.TestCase):
-  """Narrowing the matrix to the shards a change can reach.
-
-  The asymmetry under test throughout: a shard wrongly run costs runner
-  minutes, a shard wrongly skipped reports a change green that was never
-  tested. Every uncertain path here has to fail open.
-  """
+  """Tests for narrowing the matrix to shards affected by changed files."""
 
   def _changed(self, *paths: str) -> str:
     """Writes a NUL-separated change list and returns its path."""
@@ -781,9 +752,7 @@ class SelectionTest(unittest.TestCase):
     self.assertIn('every shard runs', reason)
 
   def test_empty_list_runs_everything(self) -> None:
-    # Distinct from "reaches no test": an empty diff is a diff that failed to
-    # produce anything, and guessing that it means "nothing to run" is how a
-    # broken `git diff` would silently skip the whole suite.
+    # An empty diff fails open to running all shards.
     resolved, *_ = shards.resolve_shards()
     only, reason = shards.select(
         resolved, shards.all_test_files(), self._changed()
@@ -792,10 +761,7 @@ class SelectionTest(unittest.TestCase):
     self.assertIn('empty', reason)
 
   def test_a_change_no_shard_owns_runs_everything(self) -> None:
-    # Two files that reach no shard, for unrelated reasons: `conftest.py` is
-    # inside the package and changes what every test collects, and
-    # `pyproject.toml` is outside it, so `deps` cannot trace it to a test at
-    # all. Neither may be read as "nothing to run".
+    # Configuration changes outside shard ownership trigger a full run.
     resolved, *_ = shards.resolve_shards()
     files = shards.all_test_files()
     for path in ('tokamax/conftest.py', 'pyproject.toml'):
@@ -804,13 +770,13 @@ class SelectionTest(unittest.TestCase):
         self.assertIsNone(only)
 
   def test_documentation_selects_nothing(self) -> None:
-    # An empty set is a real answer, not a failure: `None` means "run
-    # everything" and these two must never be confused.
     resolved, *_ = shards.resolve_shards()
-    only, _ = shards.select(
-        resolved, shards.all_test_files(), self._changed('README.md')
-    )
-    self.assertEqual(only, set())
+    for path in ('README.md', 'docs/tokamax_ops.ipynb'):
+      with self.subTest(path=path):
+        only, _ = shards.select(
+            resolved, shards.all_test_files(), self._changed(path)
+        )
+        self.assertEqual(only, set())
 
   def test_a_test_file_selects_its_own_shard(self) -> None:
     files = shards.all_test_files()
@@ -821,7 +787,6 @@ class SelectionTest(unittest.TestCase):
     self.assertTrue(only)
     for name in only:
       self.assertIn(name, resolved)
-    # Whichever shards those are, they are the ones that collect the file.
     owning = {
         n
         for n, s in resolved.items()
@@ -830,8 +795,6 @@ class SelectionTest(unittest.TestCase):
     self.assertEqual(only & owning, owning)
 
   def test_selection_covers_every_affected_file(self) -> None:
-    # The property that matters: nothing affected is left unrun. Checked
-    # against a high fan-in module, so the selected set is large but not all.
     files = shards.all_test_files()
     resolved, *_ = shards.resolve_shards(files)
     affected, reason = deps.affected_tests(['tokamax/_src/config.py'])
@@ -840,15 +803,12 @@ class SelectionTest(unittest.TestCase):
     ran = set()
     for name in only:
       ran |= shards.collected_by(resolved[name]['paths'], files)
-    # Minus the files pytest never collects: `deps` counts `test_base.py` as
-    # affected because a real test imports it, and that real test is in `ran`.
+    # Exclude non-collected helper files that match IGNORED_GLOBS.
     self.assertEqual(
         affected - ran - matches(affected, shards.IGNORED_GLOBS), set()
     )
 
   def test_an_unclaimed_affected_file_forces_a_full_run(self) -> None:
-    # `check_consistency` should make this unreachable. If the two ever
-    # disagree, the safe reading is to run everything, not to drop the file.
     files = shards.all_test_files()
     resolved, *_ = shards.resolve_shards(files)
     stripped = {n: dict(s) for n, s in resolved.items()}
@@ -862,9 +822,7 @@ class SelectionTest(unittest.TestCase):
     self.assertIn('no shard', reason)
 
   def test_ignored_files_do_not_force_a_full_run(self) -> None:
-    # `test_base.py` is a test file to `deps` (something imports it) and not
-    # one to pytest (`IGNORED_GLOBS`). Treating that as an unclaimed file
-    # would make every change to a base class a full run.
+    # Ignored files matching IGNORED_GLOBS do not count as unclaimed tests.
     files = shards.all_test_files()
     resolved, *_ = shards.resolve_shards(files)
     self.assertEqual(
@@ -875,12 +833,7 @@ class SelectionTest(unittest.TestCase):
     )
 
   def _without(self, resolved: shards.ShardMap, victim: str) -> shards.ShardMap:
-    """The shard table with `victim` taken out of every shard's paths.
-
-    Excluding a test means removing it from its shard as well as listing it:
-    `check_consistency` subtracts `excluded` from the files a shard has to
-    cover, so the two go together and neither half alone is the real state.
-    """
+    """Returns the shard table with `victim` removed from all paths."""
     stripped = {}
     for name, spec in resolved.items():
       stripped[name] = dict(spec)
@@ -916,7 +869,6 @@ class SelectionTest(unittest.TestCase):
     combos = shards.build_matrix(resolved, only=picked)
     self.assertEqual({c['shard_name'] for c in combos}, set(picked))
     self.assertEqual(len(combos), len(picked) * len(shards.RUNNERS))
-    # The compat check is narrowed by the same selection.
     binned = {
         name
         for names in shards.compat_bins(resolved, only=picked)
@@ -938,12 +890,7 @@ class SelectionTest(unittest.TestCase):
 
 
 class ExplainTest(unittest.TestCase):
-  """The log that says why each selected shard was selected.
-
-  Names shards by their formatted column rather than by substring: several
-  shard names are prefixes of others -- `attention-base` of
-  `attention-base-vjp` -- so a substring check would pass on the wrong row.
-  """
+  """Tests for explaining why shards were selected."""
 
   def _changed(self, *paths: str) -> str:
     handle, name = tempfile.mkstemp()
@@ -960,13 +907,10 @@ class ExplainTest(unittest.TestCase):
 
     split = [ln for ln in body.splitlines() if '[runs ::' in ln]
     self.assertEqual(len(split), 2, body)
-    # Disjoint class lists, which is the invariant `check_consistency`
-    # enforces on a split file and the reason running both is not duplication.
     self.assertTrue(
         any('::DotProductAttentionWithExplicitVjpTest' in l for l in split)
     )
     self.assertTrue(any('::MaskTest' in l for l in split))
-    # A shard that names whole files must not grow the annotation.
     for line in body.splitlines():
       if 'tokamax_test.py' in line:
         self.assertNotIn('[runs ::', line)
@@ -1006,12 +950,8 @@ class ExplainTest(unittest.TestCase):
 
     self.assertIn(f'      edited  {test}', body)
     self.assertNotIn(f'      import  {test}', body)
-    # The source is listed as changed, but is not itself a test file, so it
-    # is never tagged in the per-shard block.
     self.assertIn(f'      {source}', body)
     self.assertIn('2 changed file(s), 1 of them a test file:', body)
-    # Something has to have come in through the graph, or the tags are not
-    # telling the two cases apart at all.
     self.assertIn('      import  ', body)
 
   def test_a_never_collected_file_is_labelled_not_orphaned(self) -> None:
@@ -1035,14 +975,622 @@ class ExplainTest(unittest.TestCase):
     )
 
 
-class DryRunTest(unittest.TestCase):
-  """`--dry-run`, which is how selection is landed without it deciding.
+def _find_resplit(table: shards.ShardMap) -> tuple[str, str, str] | None:
+  """Finds `(src, node_id, dst)` for a file split by node ID across shards."""
+  split = collections.defaultdict(list)
+  for name, spec in sorted(table.items()):
+    if name == CATCH_ALL:
+      continue
+    for path in spec['paths']:
+      file, selector = shards.split_node_id(path)
+      if selector is not None:
+        split[file].append((name, path))
+  for entries in split.values():
+    names = sorted({n for n, _ in entries})
+    for src in names:
+      held = [p for n, p in entries if n == src]
+      dst = next((n for n in names if n != src), None)
+      if dst is not None and len(held) > 1 and len(table[src]['paths']) > 1:
+        return src, held[0], dst
+  return None
 
-  The mode exists so the selection can be read against real pull requests
-  before it gates one. What it must guarantee is therefore narrow and exact:
-  the report is the one selection would really have produced, and the matrix
-  is untouched.
+
+class TableDiffTest(unittest.TestCase):
+  """Tests for shard selection when `shards.py` itself is modified.
+
+  Tests synthesize edits against the live table without invoking git.
   """
+
+  # Synthetic test file that falls into the catch-all.
+  UNCLAIMED = 'tokamax/_src/zz_unclaimed_test.py'
+
+  @classmethod
+  def setUpClass(cls) -> None:
+    super().setUpClass()
+    with open(shards.__file__, encoding='utf-8') as f:
+      cls.base = f.read()
+    cls.files = shards.all_test_files()
+    cls.resolved = shards.resolve_shards(cls.files)[0]
+    cls.table = split_shards_table(cls.base)[1]
+    # Files excluding live catch-all contents.
+    caught = set(cls.resolved.get(CATCH_ALL, {}).get('paths', ()))
+    cls.claimed = [f for f in cls.files if f not in caught]
+
+    files = set(cls.files)
+    # Shards whose paths are all whole test files without node-ID splits.
+    plain = sorted(
+        name
+        for name, spec in cls.table.items()
+        if name != CATCH_ALL
+        and all('::' not in p and p in files for p in spec['paths'])
+    )
+    sources = [n for n in plain if len(cls.table[n]['paths']) > 1]
+    if not sources or len(plain) < 3:
+      raise AssertionError('SHARDS needs three whole-file shards, one with 2+')
+    cls.move_from = sources[0]
+    cls.move_to = next(n for n in plain if n != cls.move_from)
+    cls.moved = cls.table[cls.move_from]['paths'][-1]
+    cls.other = next(n for n in plain if n not in (cls.move_from, cls.move_to))
+    cls.resplit = _find_resplit(cls.table)
+
+  def entries(self, source: str) -> dict[str, tuple[int, int]]:
+    """Returns each shard's `[first, last)` line span in `source`."""
+    tree = ast.parse(source)
+    (statement,) = [node for node in tree.body if assigns_shards(node)]
+    assert isinstance(statement.value, ast.Dict)
+    return {
+        ast.literal_eval(key): (key.lineno - 1, value.end_lineno)
+        for key, value in zip(
+            statement.value.keys, statement.value.values, strict=True
+        )
+    }
+
+  def replace(
+      self, name: str, entry: str | None, source: str | None = None
+  ) -> str:
+    """Returns `source` with shard `name`'s entry replaced, or dropped."""
+    source = self.base if source is None else source
+    first, last = self.entries(source)[name]
+    lines = source.splitlines(keepends=True)
+    lines[first:last] = [] if entry is None else [f'    {entry},\n']
+    return ''.join(lines)
+
+  def respec(
+      self,
+      name: str,
+      source: str | None = None,
+      rename: str | None = None,
+      **changes: object,
+  ) -> str:
+    """Returns `source` with shard `name`'s spec updated by `changes`."""
+    source = self.base if source is None else source
+    spec = {**split_shards_table(source)[1][name], **changes}
+    keywords = ', '.join(f'{k}={v!r}' for k, v in spec.items())
+    return self.replace(name, f'{rename or name!r}: Spec({keywords})', source)
+
+  def move(self, source: str | None = None) -> str:
+    """Returns `source` with `moved` taken from `move_from` to `move_to`."""
+    source = self.base if source is None else source
+    table = split_shards_table(source)[1]
+    head = self.respec(
+        self.move_from,
+        source,
+        paths=tuple(
+            p for p in table[self.move_from]['paths'] if p != self.moved
+        ),
+    )
+    return self.respec(
+        self.move_to,
+        head,
+        paths=(*table[self.move_to]['paths'], self.moved),
+    )
+
+  def edit(self, *pairs: tuple[str, str], source: str | None = None) -> str:
+    """Returns the file with each `(old, new)` replaced, each exactly once."""
+    head = self.base if source is None else source
+    for old, new in pairs:
+      self.assertEqual(head.count(old), 1, old)
+      head = head.replace(old, new)
+    return head
+
+  def diff(
+      self,
+      head: str,
+      base: str | None = None,
+      files: Collection[str] | None = None,
+      class_reader: shards.Callable[[str], list[str]] = (
+          shards.declared_test_classes
+      ),
+  ) -> tuple[set[str] | None, str]:
+    """Runs `shards_from_table_diff` against `self.files` and `self.base`."""
+    return shards.shards_from_table_diff(
+        self.files if files is None else files,
+        self.base if base is None else base,
+        head,
+        class_reader=class_reader,
+    )
+
+  def _changed(self, *paths: str) -> str:
+    handle, name = tempfile.mkstemp()
+    with os.fdopen(handle, 'w') as f:
+      f.write(''.join(f'{p}\0' for p in paths))
+    self.addCleanup(os.unlink, name)
+    return name
+
+  @contextlib.contextmanager
+  def versions(self, head: str, base: str | None = None) -> Iterator[None]:
+    """Patches the readers `select` and `explain` go through."""
+    with (
+        mock.patch.object(
+            shards,
+            'read_base_shards',
+            autospec=True,
+            spec_set=True,
+            return_value=self.base if base is None else base,
+        ),
+        mock.patch.object(
+            shards,
+            'read_head_shards',
+            autospec=True,
+            spec_set=True,
+            return_value=head,
+        ),
+    ):
+      yield
+
+  def test_respec_round_trips(self) -> None:
+    head = self.respec(self.other)
+    self.assertNotEqual(head, self.base)
+    self.assertEqual(split_shards_table(head), split_shards_table(self.base))
+
+  def test_entries_accepts_an_unannotated_shards_assignment(self) -> None:
+    plain = self.edit(('SHARDS: ShardMap = {', 'SHARDS = {'))
+    self.assertEqual(
+        split_shards_table(plain)[1], split_shards_table(self.base)[1]
+    )
+    self.assertEqual(set(self.entries(plain)), set(self.table))
+
+  def test_find_resplit_skips_single_shard_node_ids(self) -> None:
+    # Files split within a single shard should not trigger resplit detection.
+    only_one = {
+        'a': {'paths': ('pkg/t_test.py::A', 'pkg/t_test.py::B')},
+        CATCH_ALL: {'paths': None},
+    }
+    self.assertIsNone(_find_resplit(only_one))
+
+  def test_no_edit_selects_nothing(self) -> None:
+    names, reason = self.diff(self.base)
+    self.assertEqual(names, set())
+    self.assertIn('table-only change; 0 of', reason)
+
+  def test_a_minutes_only_edit_selects_nothing(self) -> None:
+    spec = self.table[self.other]
+    head = self.respec(
+        self.other,
+        minutes=spec.get('minutes', 1) + 1,
+        compat_minutes=spec.get('compat_minutes', 1) + 1,
+    )
+    self.assertEqual(self.diff(head)[0], set())
+
+  def test_a_renamed_shard_with_the_same_paths_selects_nothing(self) -> None:
+    head = self.respec(self.other, rename=f'{self.other}-renamed')
+    self.assertEqual(self.diff(head)[0], set())
+
+  def test_a_comment_or_formatting_edit_selects_nothing(self) -> None:
+    # Comment and formatting edits are ignored by AST comparison.
+    head = self.edit(
+        ('# Sibling module, same directory', '# Sibling module, same dir'),
+        (
+            "    if '__pycache__' in dirpath:\n",
+            "    if '__pycache__' in dirpath:  # bytecode\n",
+        ),
+    )
+    self.assertEqual(self.diff(head)[0], set())
+
+  def test_moving_a_file_selects_both_shards(self) -> None:
+    names, reason = self.diff(self.move())
+    self.assertEqual(names, {self.move_from, self.move_to})
+    self.assertIn('table-only change; 2 of', reason)
+
+  def test_move_preserves_earlier_edits_in_source(self) -> None:
+    dropped = self.replace(self.other, None)
+    names, _ = self.diff(self.move(dropped), files=self.claimed)
+    self.assertEqual(names, {self.move_from, self.move_to, CATCH_ALL})
+
+  def test_a_new_shard_selects_it(self) -> None:
+    # A new shard claiming all catch-all files leaves the catch-all empty.
+    names, _ = self.diff(
+        self.base, base=self.replace(self.other, None), files=self.claimed
+    )
+    self.assertEqual(names, {self.other})
+
+  def test_a_new_shard_selects_a_catch_all_it_leaves_nonempty(self) -> None:
+    # If the catch-all retains other files, both it and the new shard are
+    # selected.
+    files = [*self.claimed, self.UNCLAIMED]
+    names, _ = self.diff(
+        self.base, base=self.replace(self.other, None), files=files
+    )
+    self.assertEqual(names, {self.other, CATCH_ALL})
+
+  def test_an_unchanged_nonempty_catch_all_selects_nothing(self) -> None:
+    files = [*self.claimed, self.UNCLAIMED]
+    self.assertEqual(self.diff(self.base, files=files)[0], set())
+
+  def test_dropping_a_shard_selects_the_catch_all(self) -> None:
+    # Dropped shard files move to the catch-all, selecting it.
+    names, _ = self.diff(self.replace(self.other, None), files=self.claimed)
+    self.assertEqual(names, {CATCH_ALL})
+
+  def test_a_head_table_without_a_proper_catch_all_runs_everything(
+      self,
+  ) -> None:
+    edits = {
+        'missing': self.replace(CATCH_ALL, None),
+        'with paths': self.respec(CATCH_ALL, paths=(self.moved,)),
+    }
+    for what, head in edits.items():
+      with self.subTest(what=what):
+        names, reason = self.diff(head)
+        self.assertIsNone(names)
+        self.assertIn('could not resolve the SHARDS table', reason)
+        self.assertIn('paths=None', reason)
+
+  def test_a_class_resplit_selects_both_sides(self) -> None:
+    kept = tuple(
+        p for p in self.table[self.move_from]['paths'] if p != self.moved
+    )
+    head = self.respec(
+        self.move_from, paths=(*kept, f'{self.moved}::FirstTest')
+    )
+    head = self.respec(
+        self.move_to,
+        head,
+        paths=(*self.table[self.move_to]['paths'], f'{self.moved}::SecondTest'),
+    )
+    reader = lambda f: (
+        ['FirstTest', 'SecondTest']
+        if f == self.moved
+        else shards.declared_test_classes(f)
+    )
+    names, _ = self.diff(head, class_reader=reader)
+    self.assertEqual(names, {self.move_from, self.move_to})
+
+    if self.resplit is not None:
+      src, path, dst = self.resplit
+      head = self.respec(
+          src, paths=tuple(p for p in self.table[src]['paths'] if p != path)
+      )
+      head = self.respec(dst, head, paths=(*self.table[dst]['paths'], path))
+      names, _ = self.diff(head)
+      self.assertEqual(names, {src, dst})
+
+  def test_a_diff_over_max_diff_shards_runs_everything(self) -> None:
+    with mock.patch.object(shards, 'MAX_DIFF_SHARDS', 1):
+      names, reason = self.diff(self.move())
+    self.assertIsNone(names)
+    self.assertIn(
+        f'table diff touches 2 of {len(self.resolved)} shards, over the'
+        ' diff-aware bound',
+        reason,
+    )
+
+  def test_a_diff_over_max_diff_fraction_runs_everything(self) -> None:
+    with mock.patch.object(
+        shards, 'MAX_DIFF_FRACTION', 1.5 / len(self.resolved)
+    ):
+      names, reason = self.diff(self.move())
+    self.assertIsNone(names)
+    self.assertIn('over the diff-aware bound', reason)
+
+  def test_the_bound_is_inclusive(self) -> None:
+    with (
+        mock.patch.object(shards, 'MAX_DIFF_SHARDS', 2),
+        mock.patch.object(shards, 'MAX_DIFF_FRACTION', 2 / len(self.resolved)),
+    ):
+      self.assertEqual(
+          self.diff(self.move())[0], {self.move_from, self.move_to}
+      )
+
+  def test_an_edit_outside_the_table_runs_everything(self) -> None:
+    minutes = shards.COMPAT_BIN_MINUTES
+    runner = next(iter(shards.RUNNERS.values()))
+    edits = {
+        'function': (
+            "    if '__pycache__' in dirpath:\n",
+            "    if '__pycache__' in dirpath or '.git' in dirpath:\n",
+        ),
+        'selection flag': (
+            "    '--ignore-glob=*/test_utils.py',\n",
+            "    '--ignore-glob=*/test_utils.py',\n    '-x',\n",
+        ),
+        'constant': (
+            f'COMPAT_BIN_MINUTES = {minutes}',
+            f'COMPAT_BIN_MINUTES = {minutes + 10}',
+        ),
+        'runner': (repr(runner), repr((runner[0], f'{runner[1]}-renamed'))),
+    }
+    for what, pair in edits.items():
+      with self.subTest(what=what):
+        names, reason = self.diff(self.edit(pair))
+        self.assertIsNone(names)
+        self.assertIn('changes outside the SHARDS table', reason)
+
+  def test_a_table_edit_with_a_function_edit_runs_everything(self) -> None:
+    head = self.edit(
+        ('return sorted_jax_versions()[0]', 'return sorted_jax_versions()[-1]'),
+        source=self.move(),
+    )
+    self.assertIsNone(self.diff(head)[0])
+
+  def test_read_base_shards_queries_the_merge_base(self) -> None:
+    def fake_run(
+        cmd: list[str], **_: object
+    ) -> subprocess.CompletedProcess[str]:
+      out = 'abc123\n' if cmd[1] == 'merge-base' else self.base
+      return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr='')
+
+    cases = (
+        ({'BASE_REF': 'release', 'GITHUB_BASE_REF': 'pr-base'}, 'release'),
+        ({'BASE_REF': '', 'GITHUB_BASE_REF': 'pr-base'}, 'pr-base'),
+        ({'BASE_REF': '', 'GITHUB_BASE_REF': ''}, 'main'),
+    )
+    for env, branch in cases:
+      with self.subTest(branch=branch):
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.object(
+                shards.subprocess,
+                'run',
+                autospec=True,
+                spec_set=True,
+                side_effect=fake_run,
+            ) as run,
+        ):
+          self.assertEqual(shards.read_base_shards(), self.base)
+        self.assertEqual(
+            [c.args[0] for c in run.call_args_list],
+            [
+                ['git', 'merge-base', f'origin/{branch}', 'HEAD'],
+                ['git', 'show', f'abc123:{shards.SHARDS_PATH}'],
+            ],
+        )
+
+  def test_a_base_version_that_fails_to_load_runs_everything(self) -> None:
+    error = subprocess.CalledProcessError(128, ['git', 'show'])
+    with mock.patch.object(
+        shards,
+        'read_base_shards',
+        autospec=True,
+        spec_set=True,
+        side_effect=error,
+    ):
+      names, reason = shards.shards_from_table_diff(
+          self.files, head_source=self.base
+      )
+    self.assertIsNone(names)
+    self.assertIn('could not load the base version', reason)
+
+  def test_a_head_version_that_fails_to_load_runs_everything(self) -> None:
+    with mock.patch.object(
+        shards,
+        'read_head_shards',
+        autospec=True,
+        spec_set=True,
+        side_effect=OSError('unreadable'),
+    ):
+      names, reason = shards.shards_from_table_diff(
+          self.files, base_source=self.base
+      )
+    self.assertIsNone(names)
+    self.assertIn('could not load the head version', reason)
+
+  def test_a_missing_git_runs_everything(self) -> None:
+    with mock.patch.object(
+        shards.subprocess,
+        'run',
+        autospec=True,
+        spec_set=True,
+        side_effect=FileNotFoundError('git'),
+    ):
+      names, reason = shards.shards_from_table_diff(
+          self.files, head_source=self.base
+      )
+    self.assertIsNone(names)
+    self.assertIn('could not load the base version', reason)
+
+  def test_a_base_version_that_does_not_parse_runs_everything(self) -> None:
+    cases = {
+        'syntax error': ('SHARDS = {', 'could not read the SHARDS table'),
+        'missing SHARDS': ('X = 1\n', '0 assignments to SHARDS, expected 1'),
+        'not a dict display': (
+            'SHARDS = dict(a=1)\n',
+            'SHARDS is not a dict display',
+        ),
+        'dict unpacking': (
+            'SHARDS = {**OTHER}\n',
+            'SHARDS unpacks another mapping',
+        ),
+        'non-string key': (
+            "SHARDS = {1: Spec(paths=('a_test.py',))}\n",
+            'shard name is not a string',
+        ),
+        'unhashable key': (
+            "SHARDS = {['a']: Spec(paths=('a_test.py',))}\n",
+            'shard name is not a string',
+        ),
+        'repeated keyword': (
+            (
+                "SHARDS = {'a': Spec(paths=('a_test.py',), minutes=1,"
+                ' minutes=2)}\n'
+            ),
+            'a shard spec repeats a keyword',
+        ),
+        'unhashable spec literal': (
+            "SHARDS = {'a': Spec(paths=({['x']: 1},))}\n",
+            'not a literal shard spec',
+        ),
+        'missing paths': (
+            "SHARDS = {'a': Spec(minutes=1)}\n",
+            'shard spec has no paths',
+        ),
+        'non-tuple paths': (
+            "SHARDS = {'a': Spec(paths=['a_test.py'])}\n",
+            'shard paths is not a tuple of strings',
+        ),
+        'non-catch-all paths=None': (
+            "SHARDS = {'a': Spec(paths=None), 'catch-all': Spec(paths=None)}\n",
+            "shard 'a' must not have paths=None",
+        ),
+    }
+    for what, (base, expected) in cases.items():
+      with self.subTest(what=what):
+        names, reason = self.diff(self.base, base=base)
+        self.assertIsNone(names)
+        self.assertIn(expected, reason)
+
+  def test_a_shard_declared_twice_runs_everything(self) -> None:
+    # Duplicate shard definitions in the AST must be rejected.
+    head = self.respec(self.other, rename=self.move_to)
+    names, reason = self.diff(head)
+    self.assertIsNone(names)
+    self.assertIn('declared twice', reason)
+
+  def test_a_spec_that_is_not_a_literal_runs_everything(self) -> None:
+    paths = self.table[self.other]['paths']
+    head = self.replace(
+        self.other, f'{self.other!r}: Spec(paths={paths!r}, minutes=max(1, 2))'
+    )
+    names, reason = self.diff(head)
+    self.assertIsNone(names)
+    self.assertIn('could not read the SHARDS table', reason)
+
+  def test_a_head_table_failing_check_consistency_runs_everything(
+      self,
+  ) -> None:
+    gone = 'tokamax/_src/gone_test.py'
+    head = self.respec(
+        self.other, paths=(*self.table[self.other]['paths'], gone)
+    )
+    names, reason = self.diff(head)
+    self.assertIsNone(names)
+    self.assertIn('head table fails check_consistency', reason)
+    self.assertIn(gone, reason)
+
+  def test_select_runs_only_the_table_diff(self) -> None:
+    with self.versions(self.move()):
+      only, reason = shards.select(
+          self.resolved, self.files, self._changed(shards.SHARDS_PATH)
+      )
+    self.assertEqual(only, {self.move_from, self.move_to})
+    self.assertIn('table-only change; 2 of', reason)
+
+  def test_select_after_a_minutes_only_edit_runs_nothing(self) -> None:
+    minutes = self.table[self.other].get('minutes', 1) + 1
+    with self.versions(self.respec(self.other, minutes=minutes)):
+      only, _ = shards.select(
+          self.resolved, self.files, self._changed(shards.SHARDS_PATH)
+      )
+    self.assertEqual(only, set())
+
+  def test_select_fails_open_with_the_reason(self) -> None:
+    error = subprocess.CalledProcessError(128, ['git', 'show'])
+    with mock.patch.object(
+        shards,
+        'read_base_shards',
+        autospec=True,
+        spec_set=True,
+        side_effect=error,
+    ):
+      only, reason = shards.select(
+          self.resolved, self.files, self._changed(shards.SHARDS_PATH)
+      )
+    self.assertIsNone(only)
+    self.assertEqual(
+        reason, 'every shard runs: shards.py: could not load the base version'
+    )
+
+  def test_select_fails_open_when_table_diff_names_an_unknown_shard(
+      self,
+  ) -> None:
+    without_move_to = {
+        k: v for k, v in self.resolved.items() if k != self.move_to
+    }
+    with self.versions(self.move()):
+      only, reason = shards.select(
+          without_move_to, self.files, self._changed(shards.SHARDS_PATH)
+      )
+    self.assertIsNone(only)
+    self.assertEqual(
+        reason,
+        'every shard runs: shards.py: table diff names unknown shard'
+        f' {self.move_to}',
+    )
+
+  def test_select_unions_the_table_diff_with_the_rest_of_the_change(
+      self,
+  ) -> None:
+    test = 'tokamax/tokamax_test.py'
+    reached, _ = shards.select(self.resolved, self.files, self._changed(test))
+    self.assertTrue(reached)
+    with self.versions(self.move()):
+      only, _ = shards.select(
+          self.resolved, self.files, self._changed(shards.SHARDS_PATH, test)
+      )
+    self.assertEqual(only, {self.move_from, self.move_to} | reached)
+
+  def test_any_other_path_outside_the_package_still_runs_everything(
+      self,
+  ) -> None:
+    for other in ('.github/ci/deps.py', 'pyproject.toml'):
+      with self.subTest(other=other):
+        with self.versions(self.move()):
+          only, reason = shards.select(
+              self.resolved,
+              self.files,
+              self._changed(shards.SHARDS_PATH, other),
+          )
+        self.assertIsNone(only)
+        self.assertIn(f'{other} is outside tokamax/', reason)
+
+  def test_explain_says_why(self) -> None:
+    with self.versions(self.move()):
+      body = '\n'.join(
+          shards.explain(
+              self.resolved, self.files, self._changed(shards.SHARDS_PATH)
+          )
+      )
+    self.assertIn(
+        f"shards.py: table-only change; 2 of {len(self.resolved)} shards'"
+        ' test paths changed',
+        body,
+    )
+    for name in (self.move_from, self.move_to):
+      self.assertRegex(
+          body,
+          rf'(?m)^  {re.escape(name)}\s+.*\n'
+          r'      table   test paths changed in \.github/ci/shards\.py$',
+      )
+    self.assertNotIn(f'  {self.other:32s} ', body)
+
+  def test_explain_fails_open_with_the_reason(self) -> None:
+    minutes = shards.COMPAT_BIN_MINUTES
+    with self.versions(
+        self.edit((
+            f'COMPAT_BIN_MINUTES = {minutes}',
+            f'COMPAT_BIN_MINUTES = {minutes + 10}',
+        ))
+    ):
+      body = shards.explain(
+          self.resolved, self.files, self._changed(shards.SHARDS_PATH)
+      )
+    self.assertEqual(
+        body, ['every shard runs: shards.py: changes outside the SHARDS table']
+    )
+
+
+class DryRunTest(unittest.TestCase):
+  """Tests for `--dry-run`, which logs shard selection without narrowing."""
 
   def _matrix(self, *argv: str) -> tuple[dict[str, str], str]:
     """Runs `matrix` and returns its `key=value` outputs and its stderr."""
@@ -1071,14 +1619,11 @@ class DryRunTest(unittest.TestCase):
     dry, log = self._matrix('--changed-from', changed, '--dry-run')
     full, _ = self._matrix()
 
-    # Worth asserting that the selection is real before asserting that the
-    # dry run ignores it: if `select` returned everything, the interesting
-    # half of this test would pass for the wrong reason.
+    # Verify selection would narrow before asserting dry-run ignores it.
     self.assertNotEqual(live['include'], full['include'])
     self.assertEqual(dry['include'], full['include'])
     self.assertNotEqual(live['compat_include'], full['compat_include'])
     self.assertEqual(dry['compat_include'], full['compat_include'])
-    # The reason reaches the run summary through this line only.
     self.assertIn('DRY RUN', log.partition('\n')[0])
     self.assertIn('would select', log)
 
@@ -1086,7 +1631,6 @@ class DryRunTest(unittest.TestCase):
     dry, log = self._matrix('--dry-run')
     full, _ = self._matrix()
     self.assertEqual(dry['include'], full['include'])
-    # Nothing was narrowed, so there is no dry run to announce.
     self.assertNotIn('DRY RUN', log)
 
   def test_dry_run_leaves_the_other_outputs_alone(self) -> None:
@@ -1095,8 +1639,7 @@ class DryRunTest(unittest.TestCase):
     full, _ = self._matrix()
     self.assertEqual(dry['pytest_flags'], full['pytest_flags'])
     self.assertEqual(dry['catch_all'], full['catch_all'])
-    # A documentation-only change selects nothing, and `include` being `[]`
-    # is what skips `shard-tests`. A dry run must not trip that path.
+    # Dry-run must not emit an empty matrix for docs-only changes.
     self.assertNotEqual(dry['include'], '[]')
     self.assertNotEqual(dry['compat_include'], '[]')
 

@@ -16,6 +16,7 @@
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from tokamax._src.autotuning import arg_spec
 from tokamax._src.ops.ragged_dot import base
 
@@ -62,6 +63,18 @@ SPEC_SHAPES = {
 }
 
 
+def _uniform_weight_group_sizes(
+    m: int, num_groups: int, seed: int = 0
+) -> tuple[int, ...]:
+  # Similar to `gmm_v2.util.get_group_sizes`, the sizes are
+  # much more skewed than those of `base.generate_group_sizes`.
+  rng = np.random.default_rng(seed)
+  weights = rng.uniform(size=num_groups - 1).astype(np.float32)
+  weights /= weights.sum()
+  sizes = np.floor(weights * m).astype(np.int32)
+  return tuple(map(int, np.append(sizes, m - sizes.sum())))
+
+
 def _make_spec(
     name,
     num_groups,
@@ -73,6 +86,7 @@ def _make_spec(
     group_sizes=None,
     project='',
     tags=(),
+    excluded_platforms=(),
 ) -> arg_spec.ArgSpec:
   """Make an argument spec for a ragged dot operation."""
   lhs = jax.ShapeDtypeStruct((m, k), lhs_dtype)
@@ -88,7 +102,13 @@ def _make_spec(
     )
 
   args = dict(lhs=lhs, rhs=rhs, group_sizes=group_sizes)
-  return arg_spec.ArgSpec(name=name, args=args, project=project, tags=tags)
+  return arg_spec.ArgSpec(
+      name=name,
+      args=args,
+      project=project,
+      tags=tags,
+      excluded_platforms=excluded_platforms,
+  )
 
 
 def _make_maxtext_spec(
@@ -104,6 +124,8 @@ def _make_maxtext_spec(
       rhs_dtype=jnp.bfloat16,
       project='maxtext',
       tags=tags,
+      # MaxText ragged dot shapes are TPU workloads; skip them on GPU.
+      excluded_platforms=('gpu',),
   )
 
 
@@ -123,16 +145,26 @@ def _make_maxtext_gmm_v2_spec(
   lhs = jax.ShapeDtypeStruct((m, k), jnp.bfloat16)
   if quantized:
     args = dict(
-        lhs=AsQArray(lhs, jnp.float8_e4m3fn),  # pyrefly: ignore[bad-argument-type]
+        lhs=AsQArray(
+            lhs,  # pyrefly: ignore[bad-argument-type]
+            jnp.float8_e4m3fn,
+            calibration_method='fixed,-224,224',
+        ),
         rhs=QArray(
             qvalue=jax.ShapeDtypeStruct((num_groups, k, n), jnp.float8_e4m3fn),  # pyrefly: ignore[bad-argument-type]
+            # Here the scale is 3-D, as produced by qwix.
+            # `gmm_v2_perf_test` passes the kernel a 4-D scale with an explicit
+            # jnp.expand_dims so its measurement does not include this expansion
             scale=jax.ShapeDtypeStruct(  # pyrefly: ignore[bad-argument-type]
-                (num_groups, k // block_size, n), jnp.bfloat16
+                (num_groups, k // block_size, n), jnp.float32
             ),
         ),
+        # Same distribution as `gmm_v2_perf_test`.
         group_sizes=base.GroupSizes(
-            jax.ShapeDtypeStruct((num_groups,), dtype=jnp.int32), m
+            jax.ShapeDtypeStruct((num_groups,), dtype=jnp.int32),
+            _uniform_weight_group_sizes(m, num_groups),
         ),
+        zero_initialize=True,
         preferred_element_type=jnp.bfloat16,
     )
   else:
@@ -143,6 +175,7 @@ def _make_maxtext_gmm_v2_spec(
         group_sizes=base.GroupSizes(
             jax.ShapeDtypeStruct((num_groups,), dtype=jnp.int32), m
         ),
+        zero_initialize=True,
         preferred_element_type=jnp.bfloat16,
     )
   return arg_spec.ArgSpec(
@@ -150,7 +183,63 @@ def _make_maxtext_gmm_v2_spec(
       args=args,
       project=project,
       tags=tags,
+      # MaxText ragged dot shapes are TPU workloads; skip them on GPU.
+      excluded_platforms=('gpu',),
   )
+
+
+def _make_fp8_gmm_v2_spec(
+    name: str,
+    *,
+    num_groups: int,
+    m: int,
+    k: int,
+    n: int,
+    quantize_lhs: bool,
+    equal_groups: bool,
+    block_size: int = 256,
+    fuse_act: str | None = None,
+    project: str,
+    tags: tuple[arg_spec.Tag, ...] = ('forward_only',),
+) -> arg_spec.ArgSpec:
+  """Makes a GMM v2 spec with fp8 weights.
+
+  Args:
+    name: Spec name.
+    num_groups: Number of local experts.
+    m: Number of routed rows.
+    k: Contracting dimension.
+    n: Output dimension, including both halves of a fused activation.
+    quantize_lhs: Whether the kernel quantizes the activations to fp8 (W8A8).
+      Otherwise the activations stay bf16 (W8A16).
+    equal_groups: Whether all groups have `m // num_groups` rows. Otherwise the
+      group sizes are random, as in the other specs (`generate_group_sizes`).
+    block_size: Sub-channel block size of the weight scales along `k`.
+    fuse_act: Optional fused gate-up activation.
+    project: Project name.
+    tags: Spec tags.
+
+  Returns:
+    The arg spec.
+  """
+  lhs = jax.ShapeDtypeStruct((m, k), jnp.bfloat16)
+  args = dict(
+      lhs=AsQArray(lhs, jnp.float8_e4m3fn) if quantize_lhs else lhs,  # pyrefly: ignore[bad-argument-type]
+      rhs=QArray(
+          qvalue=jax.ShapeDtypeStruct((num_groups, k, n), jnp.float8_e4m3fn),  # pyrefly: ignore[bad-argument-type]
+          scale=jax.ShapeDtypeStruct(  # pyrefly: ignore[bad-argument-type]
+              (num_groups, k // block_size, n), jnp.bfloat16
+          ),
+      ),
+      group_sizes=base.GroupSizes(
+          jax.ShapeDtypeStruct((num_groups,), dtype=jnp.int32),
+          tuple([m // num_groups] * num_groups) if equal_groups else m,
+      ),
+      zero_initialize=True,
+      fuse_gateup_activation=fuse_act,
+      preferred_element_type=jnp.bfloat16,
+  )
+  return arg_spec.ArgSpec(name=name, args=args, project=project, tags=tags)
 
 
 def _make_ullm_gmm_v2_spec(
@@ -163,29 +252,45 @@ def _make_ullm_gmm_v2_spec(
     block_size: int,
     fuse_act: str | None = None,
     num_groups: int = 64,
+    num_global_groups: int | None = None,
+    group_offset: int | None = None,
+    scale_dtype: jnp.dtype = jnp.bfloat16,  # pyrefly: ignore[bad-function-definition]
     project: str = 'ullm',
     tags: tuple[arg_spec.Tag, ...] = ('primary', 'forward_only'),
 ) -> arg_spec.ArgSpec:
-  """Make a ULLM MoE GMM v2 spec."""
+  """Make a ULLM MoE GMM v2 spec.
+
+  With `num_global_groups` and `group_offset`, `group_sizes` covers all experts
+  but only the `num_groups` local experts from `group_offset` are computed.
+  """
   num_q_blocks = k // block_size
+  if num_global_groups is None:
+    num_global_groups = num_groups
   group_sizes = base.GroupSizes(
-      jax.ShapeDtypeStruct((num_groups,), dtype=jnp.int32),
-      tuple([m // num_groups] * num_groups),
+      jax.ShapeDtypeStruct((num_global_groups,), dtype=jnp.int32),
+      tuple([m // num_global_groups] * num_global_groups),
   )
+  extra_args = {}
+  if group_offset is not None:
+    extra_args['group_offset'] = np.array([group_offset], np.int32)
   args = dict(
       lhs=AsQArray(
           jax.ShapeDtypeStruct((m, k), jnp.bfloat16), jnp.float8_e4m3fn  # pyrefly: ignore[bad-argument-type]
       ),
       rhs=QArray(
           qvalue=jax.ShapeDtypeStruct((num_groups, k, n), weight_dtype),  # pyrefly: ignore[bad-argument-type]
+          # Here the scale is 3-D, as produced by qwix.
+          # `gmm_v2_perf_test` passes the kernel a 4-D scale with an explicit
+          # jnp.expand_dims so its measurement does not include this expansion.
           scale=jax.ShapeDtypeStruct(  # pyrefly: ignore[bad-argument-type]
-              (num_groups, num_q_blocks, n), jnp.bfloat16
+              (num_groups, num_q_blocks, n), scale_dtype
           ),
       ),
       group_sizes=group_sizes,
       zero_initialize=False,
       fuse_gateup_activation=fuse_act,
       preferred_element_type=jnp.bfloat16,
+      **extra_args,
   )
   return arg_spec.ArgSpec(
       name=name,
@@ -248,15 +353,37 @@ ARG_SPECS = (
     )
     + tuple(_make_spec(name, *args) for name, args in SPEC_SHAPES.items())
     + (
-        # Use smaller input shapes to avoid XLA implementation from OOMing.
         _make_maxtext_gmm_v2_spec(
-            'gmm_v2_maxtext_8192x7168_64x7168x1024',
-            num_groups=64,
-            m=8192,
+            'gmm_v2_maxtext_262144x7168_256x7168x1024',
+            num_groups=256,
+            m=262144,
             n=1024,
             k=7168,
             block_size=256,
             quantized=True,
+        ),
+        # drhs (tgmm) of the spec above, with an fp8 gradient.
+        arg_spec.ArgSpec(
+            name='tgmm_v2_maxtext_262144x7168_256x7168x1024',
+            args=dict(
+                lhs=jax.ShapeDtypeStruct((262144, 7168), jnp.float8_e4m3fn),
+                rhs=QArray(
+                    qvalue=jax.ShapeDtypeStruct((262144, 1024), jnp.float8_e5m2),  # pyrefly: ignore[bad-argument-type]
+                    scale=jax.ShapeDtypeStruct((1, 1024), jnp.float32),  # pyrefly: ignore[bad-argument-type]
+                ),
+                # Same distribution as `gmm_v2_perf_test`.
+                group_sizes=base.GroupSizes(
+                    jax.ShapeDtypeStruct((256,), dtype=jnp.int32),
+                    _uniform_weight_group_sizes(262144, 256),
+                ),
+                ragged_dot_dimension_numbers=base.RAGGED_CONTRACTING_DOT_DIM_NUMS,
+                preferred_element_type=jnp.bfloat16,
+            ),
+            project='maxtext',
+            # `forward_only` stops the autotuning pipeline from deriving VJP
+            # specs from this spec, which is already a backward op.
+            tags=('primary', 'forward_only'),
+            excluded_platforms=('gpu',),
         ),
         _make_ullm_gmm_v2_spec(
             'gmm_v2_ullm_fp8_prefill_gate_up',
@@ -266,6 +393,9 @@ ARG_SPECS = (
             fuse_act='silu',
             weight_dtype=jnp.float8_e4m3fn,  # pyrefly: ignore[bad-argument-type]
             block_size=4096,
+            num_global_groups=512,
+            group_offset=256,
+            scale_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
         ),
         _make_ullm_gmm_v2_spec(
             'gmm_v2_ullm_fp8_prefill_down',
@@ -275,6 +405,9 @@ ARG_SPECS = (
             fuse_act=None,
             weight_dtype=jnp.float8_e4m3fn,  # pyrefly: ignore[bad-argument-type]
             block_size=1024,
+            num_global_groups=512,
+            group_offset=256,
+            scale_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
         ),
         _make_ullm_gmm_v2_spec(
             'gmm_v2_ullm_fp8_decode_gate_up',
@@ -284,6 +417,9 @@ ARG_SPECS = (
             fuse_act='silu',
             weight_dtype=jnp.float8_e4m3fn,  # pyrefly: ignore[bad-argument-type]
             block_size=4096,
+            num_global_groups=512,
+            group_offset=256,
+            scale_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
         ),
         _make_ullm_gmm_v2_spec(
             'gmm_v2_ullm_fp8_decode_down',
@@ -293,6 +429,9 @@ ARG_SPECS = (
             fuse_act=None,
             weight_dtype=jnp.float8_e4m3fn,  # pyrefly: ignore[bad-argument-type]
             block_size=1024,
+            num_global_groups=512,
+            group_offset=256,
+            scale_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
         ),
         _make_ullm_gmm_v2_spec(
             'gmm_v2_ullm_fp4_prefill_gate_up',
@@ -302,6 +441,9 @@ ARG_SPECS = (
             fuse_act='silu',
             weight_dtype=jnp.float4_e2m1fn,  # pyrefly: ignore[bad-argument-type]
             block_size=64,
+            num_global_groups=512,
+            group_offset=256,
+            scale_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
         ),
         _make_ullm_gmm_v2_spec(
             'gmm_v2_ullm_fp4_prefill_down',
@@ -311,6 +453,9 @@ ARG_SPECS = (
             fuse_act=None,
             weight_dtype=jnp.float4_e2m1fn,  # pyrefly: ignore[bad-argument-type]
             block_size=64,
+            num_global_groups=512,
+            group_offset=256,
+            scale_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
         ),
         _make_ullm_gmm_v2_spec(
             'gmm_v2_ullm_fp4_decode_gate_up',
@@ -320,6 +465,9 @@ ARG_SPECS = (
             fuse_act='silu',
             weight_dtype=jnp.float4_e2m1fn,  # pyrefly: ignore[bad-argument-type]
             block_size=64,
+            num_global_groups=512,
+            group_offset=256,
+            scale_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
         ),
         _make_ullm_gmm_v2_spec(
             'gmm_v2_ullm_fp4_decode_down',
@@ -329,6 +477,9 @@ ARG_SPECS = (
             fuse_act=None,
             weight_dtype=jnp.float4_e2m1fn,  # pyrefly: ignore[bad-argument-type]
             block_size=64,
+            num_global_groups=512,
+            group_offset=256,
+            scale_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
         ),
         # Qwen 3.5 MoE GMM v2 benchmark shapes:
         _make_ullm_gmm_v2_spec(
@@ -507,5 +658,125 @@ ARG_SPECS = (
             block_size=1024,
             project='qwen3_5',
         ),
+        # Qwen 3.8 MoE 512 experts EP=32:
+        # Decode (m=1536 tokens across 16 local experts)
+        _make_ullm_gmm_v2_spec(
+            'qwen_3_8_decode_gate_up',
+            num_groups=16,
+            m=1536,
+            k=8192,
+            n=4096,  # N=Ngate+Nup=2048+2048=4096
+            fuse_act='silu',
+            weight_dtype=jnp.float8_e4m3fn,  # pyrefly: ignore[bad-argument-type]
+            block_size=8192,
+            project='qwen3_8',
+        ),
+        _make_ullm_gmm_v2_spec(
+            'qwen_3_8_decode_down',
+            num_groups=16,
+            m=1536,
+            k=2048,
+            n=8192,
+            fuse_act=None,
+            weight_dtype=jnp.float8_e4m3fn,  # pyrefly: ignore[bad-argument-type]
+            block_size=2048,
+            project='qwen3_8',
+        ),
+        # Prefill (m=16384 tokens across 16 local experts)
+        _make_ullm_gmm_v2_spec(
+            'qwen_3_8_prefill_gate_up',
+            num_groups=16,
+            m=16384,
+            k=8192,
+            n=4096,  # N=Ngate+Nup=2048+2048=4096
+            fuse_act='silu',
+            weight_dtype=jnp.float8_e4m3fn,  # pyrefly: ignore[bad-argument-type]
+            block_size=8192,
+            project='qwen3_8',
+        ),
+        _make_ullm_gmm_v2_spec(
+            'qwen_3_8_prefill_down',
+            num_groups=16,
+            m=16384,
+            k=2048,
+            n=8192,
+            fuse_act=None,
+            weight_dtype=jnp.float8_e4m3fn,  # pyrefly: ignore[bad-argument-type]
+            block_size=2048,
+            project='qwen3_8',
+        ),
+    )
+    # FP8-weight prefill shapes, with equal and random group sizes. With the
+    # default tiling, these reach 4 buckets on chips with large VMEM, where the
+    # unrolled kernel can exceed instruction memory.
+    + tuple(
+        _make_fp8_gmm_v2_spec(
+            f'{model}_{proj}_m{m}_{"w8a8" if quantize_lhs else "w8a16"}'
+            f'_{"equal" if equal_groups else "random"}',
+            num_groups=num_groups,
+            m=m,
+            k=k,
+            n=n,
+            quantize_lhs=quantize_lhs,
+            equal_groups=equal_groups,
+            block_size=block_size,
+            fuse_act=fuse_act,
+            project=project,
+        )
+        for model, proj, num_groups, m, k, n, block_size, fuse_act, project in (
+            # DeepSeek-V3: 256 experts, top-8, 65,536 tokens.
+            (
+                'dsv3',
+                'gate_up',
+                256,
+                524288,
+                7168,
+                2 * 2048,
+                256,
+                'silu',
+                'deepseek3',
+            ),
+            ('dsv3', 'down', 256, 524288, 2048, 7168, 256, None, 'deepseek3'),
+            # DeepSeek-V4: 24 local experts (384 / EP=16), top-6, 16,384
+            # tokens per device.
+            (
+                'dsv4',
+                'gate_up',
+                24,
+                98304,
+                7168,
+                2 * 3072,
+                512,
+                'silu',
+                'deepseek4',
+            ),
+            ('dsv4', 'down', 24, 98304, 3072, 7168, 512, None, 'deepseek4'),
+            # Qwen3.8: 16 experts per TensorCore, prefill (16 x 8,192 tokens).
+            (
+                'qwen3_8',
+                'gate_up',
+                16,
+                40960,
+                8192,
+                2 * 2048,
+                256,
+                'silu',
+                'qwen3_8',
+            ),
+            (
+                'qwen3_8',
+                'gate_up',
+                16,
+                131072,
+                8192,
+                2 * 2048,
+                256,
+                'silu',
+                'qwen3_8',
+            ),
+            ('qwen3_8', 'down', 16, 131072, 2048, 8192, 256, None, 'qwen3_8'),
+        )
+        for quantize_lhs in (False, True)
+        for equal_groups in (True, False)
     )
 )

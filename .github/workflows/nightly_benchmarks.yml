@@ -37,10 +37,10 @@ permissions:
 jobs:
   run_benchmarks:
     name: Run Tokamax benchmarks
-    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@887b34acdb5c70bbd2bc93bb11c2d0a103698e7f # main
+    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@2d9c9f79db77f1896526008e8a30e181fa39ab6d # main
     with:
       registry_file: "tokamax/benchmarks/benchmark_registry.pbtxt"
-      bap_ref: "887b34acdb5c70bbd2bc93bb11c2d0a103698e7f"
+      bap_ref: "2d9c9f79db77f1896526008e8a30e181fa39ab6d"
       publish_metrics: true
       pub_sub_gcp_project_id: "ml-oss-benchmarking-production"
       pub_sub_gcp_topic_id: "public-results-prod"

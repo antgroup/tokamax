@@ -17,10 +17,12 @@
 from collections.abc import Callable
 import dataclasses
 import functools
+import inspect
 import math
-from typing import Any, cast
+from typing import Any, cast, overload
 
 import jax
+from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic import gpu as mgpu
 from jax.experimental.pallas import mosaic_gpu as plgpu
@@ -35,6 +37,59 @@ import numpy as np
 def num_bits(dtype: jax.typing.DTypeLike) -> int:
   fn = jnp.finfo if jnp.issubdtype(dtype, jnp.floating) else jnp.iinfo
   return fn(dtype).bits
+
+
+@overload
+def udiv(a: int, b: int) -> int:
+  ...
+
+
+@overload
+def udiv(a: int | jax.Array, b: int | jax.Array) -> jax.Array:
+  ...
+
+
+def udiv(a: int | jax.Array, b: int | jax.Array) -> int | jax.Array:
+  """Unsigned integer division for non-negative int32/uint32 operands."""
+  if isinstance(a, int) and isinstance(b, int):
+    return a // b
+  dtype = jnp.result_type(a, b)
+  u_dtype = jnp.uint32 if dtype == jnp.int32 else dtype
+  return lax.div(jnp.asarray(a, u_dtype), jnp.asarray(b, u_dtype)).astype(dtype)
+
+
+@overload
+def urem(a: int, b: int) -> int:
+  ...
+
+
+@overload
+def urem(a: int | jax.Array, b: int | jax.Array) -> jax.Array:
+  ...
+
+
+def urem(a: int | jax.Array, b: int | jax.Array) -> int | jax.Array:
+  """Unsigned integer remainder for non-negative int32/uint32 operands."""
+  if isinstance(a, int) and isinstance(b, int):
+    return a % b
+  dtype = jnp.result_type(a, b)
+  u_dtype = jnp.uint32 if dtype == jnp.int32 else dtype
+  return lax.rem(jnp.asarray(a, u_dtype), jnp.asarray(b, u_dtype)).astype(dtype)
+
+
+@overload
+def ucdiv(a: int, b: int) -> int:
+  ...
+
+
+@overload
+def ucdiv(a: int | jax.Array, b: int | jax.Array) -> jax.Array:
+  ...
+
+
+def ucdiv(a: int | jax.Array, b: int | jax.Array) -> int | jax.Array:
+  """Unsigned ceiling division for non-negative int32/uint32 operands."""
+  return udiv(a + (b - 1), b)
 
 
 def tile_swizzle_transforms(
@@ -318,8 +373,21 @@ def int4_as_biased_f8e4m3fn(
 
 
 def _get_smem_bytes(x: Any) -> int:
+  """Returns the aligned SMEM usage in bytes for a single scratch item."""
   if isinstance(x, (plgpu.Barrier, plgpu.ClusterBarrier)):
     return (n if isinstance(n := x.num_barriers, int) else math.prod(n)) * 8
+
+  if isinstance(x, plgpu.RefUnion):
+    if x.memory_space != plgpu.SMEM:
+      return 0
+    is_ref_union = lambda y: isinstance(y, plgpu.RefUnion)
+    return max(
+        (
+            sum(map(_get_smem_bytes, jax.tree.leaves(g, is_leaf=is_ref_union)))
+            for g in x.refs
+        ),
+        default=0,
+    )
 
   if getattr(x, "memory_space", None) == plgpu.SMEM:
     size_bytes = math.prod(x.shape) * num_bits(x.dtype) // 8
@@ -393,12 +461,29 @@ def _persistent_kernel(
 
     def wrapped_body(*refs, **scratch_ref_kwargs):
 
-      def grid_loop[T](init_carry: T = None) -> Callable[[Callable[..., T]], T]:
-        return lambda body: loop_fn(init_carry=init_carry)(
-            functools.partial(body, refs)
-        )
+      def run_body(loop_fn):
 
-      return body(grid_loop, **scratch_ref_kwargs)
+        def grid_loop[T](
+            init_carry: T = None,
+        ) -> Callable[[Callable[..., T]], T]:
+          return lambda body: loop_fn(init_carry=init_carry)(
+              functools.partial(body, refs)
+          )
+
+        return body(grid_loop, **scratch_ref_kwargs)
+
+      if "allocations" not in inspect.signature(loop_fn).parameters:
+        return run_body(loop_fn)
+
+      # The loop state is allocated once, so that each thread can run its own
+      # `grid_loop`.
+      return pl.run_scoped(
+          lambda allocs: run_body(
+              functools.partial(loop_fn, allocations=allocs)
+          ),
+          allocs=loop_fn().get_allocations(),
+          collective_axes=kwargs.get("thread_name"),
+      )
 
     return plgpu.kernel(
         wrapped_body,

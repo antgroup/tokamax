@@ -29,6 +29,7 @@ import time
 from typing import Any, Final, Literal, cast, overload
 
 import jax
+from jax.experimental import layout as jax_layout
 from jax.experimental.mosaic.gpu import profiler
 import numpy as np
 from tokamax._src import batching
@@ -37,7 +38,10 @@ from tokamax._src import utils
 
 xprof_session, profile_data = None, None  # stubs for internal benchmarking
 
-from xprof.cli.tools import get_kernel_stats_tool
+try:
+  from xprof.cli.tools import get_kernel_stats_tool  # pylint: disable=g-import-not-at-top
+except ImportError:
+  get_kernel_stats_tool = None
 
 type BenchmarkMode = Literal['forward', 'forward_res', 'vjp', 'forward_and_vjp']
 # Timer functions return the time delta in ms and a dictionary of metadata.
@@ -106,6 +110,13 @@ def _safe_reset_jax_profiler_state() -> None:
     pass
 
 
+def _check_xprof_available() -> None:
+  if get_kernel_stats_tool is None:
+    raise ImportError(
+        'XProf benchmarking requires the xprof package to be installed.'
+    )
+
+
 class XprofProfileSession(contextlib.AbstractContextManager):
   """XProf context manager for profiling XLA Ops.
 
@@ -142,7 +153,7 @@ class XprofProfileSession(contextlib.AbstractContextManager):
       **xprof_session_kwargs: Additional keyword arguments to pass to
         `xprof_session.start_session`.
     """
-
+    _check_xprof_available()
     if jax.default_backend() == 'cpu':
       raise ValueError('Profiling XLA:CPU is not currently supported.')
 
@@ -352,6 +363,8 @@ class XprofProfileSession(contextlib.AbstractContextManager):
     """Pre-computes Disjoint Interval Union timings for this session."""
     if self._profile is None:
       return
+    _check_xprof_available()
+    assert get_kernel_stats_tool is not None
 
     trace_matchers = None if (re := self._event_filter_regex) is None else (re,)
 
@@ -446,17 +459,16 @@ def standardize_function[T](
     return f(*args, **kwargs)
 
   is_batched = lambda x: isinstance(x, batching.BatchedShapeDtype)
-  if any(map(is_batched, arrays)):
+  if batching.get_vmap_axis_sizes(arrays):
     if not all(map(is_batched, arrays)):
       raise ValueError('Cannot mix batched and non-batched arguments.')
 
-    if batching.get_vmap_axis_sizes(arrays):
-      array_vmap_axes = (
-          (None if axis is None else axis[0] for axis in x.vmap_axes)
-          for x in arrays
-      )
-      for in_axes in reversed(list(zip(*array_vmap_axes, strict=True))):
-        forward = jax.vmap(forward, in_axes=(in_axes,))
+    array_vmap_axes = (
+        (None if axis is None else axis[0] for axis in x.vmap_axes)
+        for x in arrays
+    )
+    for in_axes in reversed(list(zip(*array_vmap_axes, strict=True))):
+      forward = jax.vmap(forward, in_axes=(in_axes,))
 
   if seed is None:
     # `standardize_function` should be idempotent, but the vmaps added to
@@ -514,6 +526,8 @@ def xprof_timer[T](
     event_filter_regex: str | None = None,
     use_jax_profiler: bool = False,
 ) -> Timer:
+  _check_xprof_available()
+
   def timer(return_metadata):
     jax.block_until_ready(f(args))  # Warmup.
     with XprofProfileSession(
@@ -562,18 +576,25 @@ def _is_concrete(x):
 
 
 def compile_benchmark[T](
-    f: Callable[[T], Any], x: T
+    f: Callable[[T], Any], x: T, *, auto_input_layouts: bool = False
 ) -> Callable[..., BenchmarkData]:
   """Compiles a function and returns a function to benchmark it.
 
   Args:
     f: A JITable function.
     x: Input to `f`
+    auto_input_layouts: Whether XLA chooses the input layouts, as it does for
+      the parameters of a compiled program. If so, the returned function lays
+      out its input to match before timing. Otherwise the inputs use the
+      default layouts, and any transposes `f` applies to them are timed.
 
   Returns:
     A function to run the benchmark and return a `BenchmarkData` object.
   """
-  f = jax.jit(f)
+  if auto_input_layouts:
+    f = jax.jit(f, in_shardings=jax_layout.Format(jax_layout.Layout.AUTO))
+  else:
+    f = jax.jit(f)
   start_time = time.perf_counter()
   lowered = f.lower(x)
   lowering_time = time.perf_counter() - start_time
@@ -583,6 +604,8 @@ def compile_benchmark[T](
 
   assert (memory_analysis := f_compiled.memory_analysis()) is not None
   peak_mem_mb = memory_analysis.peak_memory_in_bytes / 10**6
+  # `f` takes a single argument, so `input_formats` is `((x_formats,), {})`.
+  input_formats = f_compiled.input_formats[0][0] if auto_input_layouts else None
 
   def runner(
       x: T,
@@ -610,6 +633,8 @@ def compile_benchmark[T](
     Returns:
       A `BenchmarkData` object.
     """
+    if input_formats is not None:
+      x = jax.block_until_ready(jax.device_put(x, input_formats))
     concrete_inputs = [
         z
         for z in jax.tree.leaves(x)
@@ -626,6 +651,7 @@ def compile_benchmark[T](
       if platform != 'gpu':
         raise ValueError('CUPTI profiling is only supported on GPU.')
     elif method in ('hermetic_xprof', 'xprof'):
+      _check_xprof_available()
       if platform not in ('gpu', 'tpu'):
         raise ValueError('XProf profiling is only supported on GPU or TPU.')
 

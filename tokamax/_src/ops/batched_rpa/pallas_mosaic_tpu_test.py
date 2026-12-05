@@ -14,6 +14,15 @@
 # ==============================================================================
 """Tests for Batched RPA Pallas Mosaic TPU operator."""
 
+import os
+from unittest import mock
+
+_LIBTPU_FLAG = "--xla_tpu_use_dynamic_smem_negotiation=true"
+if _LIBTPU_FLAG not in os.environ.get("LIBTPU_INIT_ARGS", ""):
+  os.environ["LIBTPU_INIT_ARGS"] = (
+      os.environ.get("LIBTPU_INIT_ARGS", "") + f" {_LIBTPU_FLAG}"
+  ).strip()
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import chex
@@ -24,6 +33,9 @@ import numpy as np
 from tokamax._src.ops.batched_rpa import base
 from tokamax._src.ops.batched_rpa import pallas_mosaic_tpu
 from tokamax._src.ops.batched_rpa import reference
+from tokamax._src.ops.batched_rpa.kernel import wrapper
+
+jax.config.parse_flags_with_absl()
 
 
 class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
@@ -60,9 +72,25 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
           distribution=[2, 3, 3],
           page_size=128,
       ),
+      dict(
+          testcase_name="non_causal_prefill_only",
+          seq_lens=[128, 128],
+          q_lens=[128, 128],
+          distribution=[0, 2, 2],
+          page_size=128,
+          use_causal_mask=False,
+      ),
+      dict(
+          testcase_name="non_causal_mixed_prefill_decode",
+          seq_lens=[128, 128, 128],
+          q_lens=[1, 1, 128],
+          distribution=[2, 3, 3],
+          page_size=128,
+          use_causal_mask=False,
+      ),
   )
   def test_pallas_matches_reference(
-      self, seq_lens, q_lens, distribution, page_size
+      self, seq_lens, q_lens, distribution, page_size, use_causal_mask=True
   ):
     num_seqs = len(seq_lens)
     num_q_heads = 4
@@ -94,7 +122,7 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
     )
     kv_cache = jax.random.normal(
         k4,
-        (total_pages, page_size, num_kv_heads * 2, head_dim_aligned),
+        (total_pages, page_size, num_kv_heads, 2, head_dim_aligned),
         dtype=jnp.bfloat16,
     )
 
@@ -115,6 +143,7 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
         page_indices=page_indices_jax,
         cu_q_lens=cu_q_lens_jax,
         distribution=distribution_jax,
+        use_causal_mask=use_causal_mask,
     )
 
     pallas_out, pallas_kv = op_pallas(
@@ -126,10 +155,399 @@ class PallasMosaicTpuBatchedRpaTest(parameterized.TestCase):
         page_indices=page_indices_jax,
         cu_q_lens=cu_q_lens_jax,
         distribution=distribution_jax,
+        use_causal_mask=use_causal_mask,
     )
 
     self.assertEqual(pallas_out.shape, ref_out.shape)
     chex.assert_trees_all_close(pallas_out, ref_out, atol=0.15, rtol=0.15)
+
+  def test_uncached_run_uses_tuning_calculate_block_sizes(self):
+    seq_lens = [256, 256, 256]
+    q_lens = [1, 1, 128]
+    page_size = 128
+    num_seqs = len(seq_lens)
+    total_q_tokens = sum(q_lens)
+    pages_per_seq = max((sl + page_size - 1) // page_size for sl in seq_lens)
+    total_pages = num_seqs * pages_per_seq
+
+    cu_q_lens = jnp.array([0, 1, 2, 130], dtype=jnp.int32)
+    kv_lens = jnp.array(seq_lens, dtype=jnp.int32)
+    page_indices = jnp.arange(total_pages, dtype=jnp.int32)
+    distribution = jnp.array([2, 3, 3], dtype=jnp.int32)
+
+    k1, k2, k3, k4 = jax.random.split(jax.random.key(0), 4)
+    queries = jax.random.normal(
+        k1, (total_q_tokens, 4, 128), dtype=jnp.bfloat16
+    )
+    keys = jax.random.normal(k2, (total_q_tokens, 2, 128), dtype=jnp.bfloat16)
+    values = jax.random.normal(
+        k3, (total_q_tokens, 2, 128), dtype=jnp.bfloat16
+    )
+    kv_cache = jax.random.normal(
+        k4, (total_pages, page_size, 2, 2, 128), dtype=jnp.bfloat16
+    )
+
+    op_pallas = pallas_mosaic_tpu.PallasTpuBatchedRpa()
+    calculated: list[
+        tuple[wrapper.configs.BlockSizes, wrapper.configs.BlockSizes]
+    ] = []
+    orig_calc = wrapper.tuning.calculate_block_sizes
+
+    def spy_calc(*args, **kwargs):
+      block_sizes = orig_calc(*args, **kwargs)
+      calculated.append(block_sizes)
+      return block_sizes
+
+    with (
+        mock.patch.object(op_pallas, "get_autotuning_cache", return_value={}),
+        mock.patch.object(
+            wrapper,
+            "ragged_paged_attention",
+            wraps=wrapper.ragged_paged_attention,
+        ) as mock_rpa,
+        mock.patch.object(
+            wrapper.tuning, "calculate_block_sizes", side_effect=spy_calc
+        ),
+        mock.patch.object(
+            wrapper.configs, "RpaConfigs", wraps=wrapper.configs.RpaConfigs
+        ) as mock_rpa_cfgs,
+    ):
+      out, _ = op_pallas(
+          queries=queries,
+          keys=keys,
+          values=values,
+          kv_cache=kv_cache,
+          kv_lens=kv_lens,
+          page_indices=page_indices,
+          cu_q_lens=cu_q_lens,
+          distribution=distribution,
+      )
+      out.block_until_ready()
+
+    mock_rpa.assert_called_once()
+    self.assertIsNone(mock_rpa.call_args.kwargs["decode_block_sizes"])
+    self.assertIsNone(mock_rpa.call_args.kwargs["prefill_block_sizes"])
+    self.assertLen(calculated, 1)
+    expected_decode, expected_prefill = calculated[0]
+    used_blocks = [call.kwargs["block"] for call in mock_rpa_cfgs.call_args_list]
+    self.assertIn(expected_decode, used_blocks)
+    self.assertIn(expected_prefill, used_blocks)
+
+  def test_pallas_attention_sink_and_decode_query_size(self):
+    seq_lens = [128, 128]
+    q_lens = [2, 2]
+    distribution = [2, 2, 2]
+    page_size = 128
+    decode_query_size = 2
+    num_seqs = len(seq_lens)
+    num_q_heads = 4
+    num_kv_heads = 2
+    head_dim = 128
+    head_dim_aligned = 128
+
+    total_q_tokens = sum(q_lens)
+    cu_q_lens = jnp.array([0, 2, 4], dtype=jnp.int32)
+    total_pages = num_seqs
+    page_indices = jnp.arange(total_pages, dtype=jnp.int32)
+    kv_lens = jnp.array(seq_lens, dtype=jnp.int32)
+    distribution_jax = jnp.array(distribution, dtype=jnp.int32)
+
+    k1, k2, k3, k4, k5 = jax.random.split(jax.random.key(42), 5)
+    queries = jax.random.normal(
+        k1, (total_q_tokens, num_q_heads, head_dim), dtype=jnp.bfloat16
+    )
+    keys = jax.random.normal(
+        k2, (total_q_tokens, num_kv_heads, head_dim), dtype=jnp.bfloat16
+    )
+    values = jax.random.normal(
+        k3, (total_q_tokens, num_kv_heads, head_dim), dtype=jnp.bfloat16
+    )
+    kv_cache = jax.random.normal(
+        k4,
+        (total_pages, page_size, num_kv_heads, 2, head_dim_aligned),
+        dtype=jnp.bfloat16,
+    )
+    attention_sink = jax.random.normal(k5, (num_q_heads,), dtype=jnp.float32)
+
+    op_base = base.BatchedRpa()
+    op_pallas = pallas_mosaic_tpu.PallasTpuBatchedRpa()
+
+    ref_out, _ = op_base(
+        queries=queries,
+        keys=keys,
+        values=values,
+        kv_cache=kv_cache,
+        kv_lens=kv_lens,
+        page_indices=page_indices,
+        cu_q_lens=cu_q_lens,
+        distribution=distribution_jax,
+        attention_sink=attention_sink,
+        decode_query_size=decode_query_size,
+    )
+    pallas_out, _ = op_pallas(
+        queries=queries,
+        keys=keys,
+        values=values,
+        kv_cache=kv_cache,
+        kv_lens=kv_lens,
+        page_indices=page_indices,
+        cu_q_lens=cu_q_lens,
+        distribution=distribution_jax,
+        attention_sink=attention_sink,
+        decode_query_size=decode_query_size,
+    )
+
+    self.assertEqual(pallas_out.shape, ref_out.shape)
+    chex.assert_trees_all_close(pallas_out, ref_out, atol=0.15, rtol=0.15)
+
+  def test_pallas_quantize_p_fp8_matches_reference(self):
+    seq_lens = [128, 128]
+    q_lens = [1, 128]
+    distribution = [1, 2, 2]
+    page_size = 128
+    num_seqs = len(seq_lens)
+    num_q_heads = 4
+    num_kv_heads = 2
+    head_dim = 128
+    head_dim_aligned = 128
+    kv_packing = 4
+
+    total_q_tokens = sum(q_lens)
+    cu_q_lens = jnp.array([0, 1, 129], dtype=jnp.int32)
+    pages_per_seq = max(
+        (seq_len + page_size - 1) // page_size for seq_len in seq_lens
+    )
+    total_pages = num_seqs * pages_per_seq
+    page_indices = jnp.arange(total_pages, dtype=jnp.int32)
+    kv_lens = jnp.array(seq_lens, dtype=jnp.int32)
+    distribution_jax = jnp.array(distribution, dtype=jnp.int32)
+
+    key1, key2, key3, key4 = jax.random.split(jax.random.key(77), 4)
+    queries = jax.random.normal(
+        key1, (total_q_tokens, num_q_heads, head_dim), dtype=jnp.bfloat16
+    )
+    keys = jax.random.normal(
+        key2, (total_q_tokens, num_kv_heads, head_dim), dtype=jnp.bfloat16
+    ).astype(jnp.float8_e4m3fn)
+    values = jax.random.normal(
+        key3, (total_q_tokens, num_kv_heads, head_dim), dtype=jnp.bfloat16
+    ).astype(jnp.float8_e4m3fn)
+    kv_cache = jax.random.normal(
+        key4,
+        (
+            total_pages,
+            page_size,
+            (num_kv_heads * 2) // kv_packing,
+            kv_packing,
+            head_dim_aligned,
+        ),
+        dtype=jnp.bfloat16,
+    ).astype(jnp.float8_e4m3fn)
+
+    op_base = base.BatchedRpa()
+    op_pallas = pallas_mosaic_tpu.PallasTpuBatchedRpa()
+
+    ref_out, _ = op_base(
+        queries=queries,
+        keys=keys,
+        values=values,
+        kv_cache=kv_cache,
+        kv_lens=kv_lens,
+        page_indices=page_indices,
+        cu_q_lens=cu_q_lens,
+        distribution=distribution_jax,
+        quantize_p=True,
+    )
+    pallas_out, _ = op_pallas(
+        queries=queries,
+        keys=keys,
+        values=values,
+        kv_cache=kv_cache,
+        kv_lens=kv_lens,
+        page_indices=page_indices,
+        cu_q_lens=cu_q_lens,
+        distribution=distribution_jax,
+        quantize_p=True,
+    )
+
+    self.assertEqual(pallas_out.shape, ref_out.shape)
+    # Both kernel and reference cast unnormalized p = exp(scores - m) to
+    # float8_e4m3fn before the PV matmul and divide by f32 rowsum l; 0.15
+    # matches the standard bf16 Pallas-vs-reference tolerance in this suite.
+    chex.assert_trees_all_close(pallas_out, ref_out, atol=0.15, rtol=0.15)
+
+  @parameterized.parameters((8, 1), (8, 2))
+  def test_pallas_folded_fp8_head_along_sublane_matches_reference(
+      self, num_q_heads, num_kv_heads
+  ):
+    seq_lens = [16, 16]
+    q_lens = [1, 16]
+    distribution = [1, 2, 2]
+    page_size = 16
+    num_seqs = len(seq_lens)
+    head_dim = 256
+    total_q_tokens = sum(q_lens)
+    cu_q_lens = jnp.array([0, 1, 17], dtype=jnp.int32)
+    total_pages = num_seqs
+    page_indices = jnp.arange(total_pages, dtype=jnp.int32)
+    kv_lens = jnp.array(seq_lens, dtype=jnp.int32)
+    distribution_jax = jnp.array(distribution, dtype=jnp.int32)
+
+    key1, key2, key3, key4 = jax.random.split(jax.random.key(88), 4)
+    queries = (
+        jax.random.normal(
+            key1, (total_q_tokens, num_q_heads, head_dim), dtype=jnp.float32
+        )
+        * 0.25
+    ).astype(jnp.bfloat16)
+    keys = (
+        jax.random.normal(
+            key2, (total_q_tokens, num_kv_heads, head_dim), dtype=jnp.float32
+        )
+        * 0.25
+    ).astype(jnp.float8_e4m3fn)
+    values = (
+        jax.random.normal(
+            key3, (total_q_tokens, num_kv_heads, head_dim), dtype=jnp.float32
+        )
+        * 0.25
+    ).astype(jnp.float8_e4m3fn)
+    kv_cache_shape = wrapper.get_kv_cache_shape(
+        total_pages,
+        page_size,
+        num_kv_heads,
+        head_dim,
+        jnp.float8_e4m3fn,
+        kv_layout=base.KVLayout.HEAD_ALONG_SUBLANE,
+    )
+    kv_cache = (
+        jax.random.normal(key4, kv_cache_shape, dtype=jnp.float32) * 0.25
+    ).astype(jnp.float8_e4m3fn)
+
+    op_base = base.BatchedRpa()
+    op_pallas = pallas_mosaic_tpu.PallasTpuBatchedRpa()
+
+    ref_out, ref_kv = op_base(
+        queries=queries,
+        keys=keys,
+        values=values,
+        kv_cache=kv_cache,
+        kv_lens=kv_lens,
+        page_indices=page_indices,
+        cu_q_lens=cu_q_lens,
+        distribution=distribution_jax,
+        kv_layout=base.KVLayout.HEAD_ALONG_SUBLANE,
+    )
+    pallas_out, pallas_kv = op_pallas(
+        queries=queries,
+        keys=keys,
+        values=values,
+        kv_cache=kv_cache,
+        kv_lens=kv_lens,
+        page_indices=page_indices,
+        cu_q_lens=cu_q_lens,
+        distribution=distribution_jax,
+        kv_layout=base.KVLayout.HEAD_ALONG_SUBLANE,
+    )
+
+    self.assertEqual(pallas_out.shape, ref_out.shape)
+    self.assertEqual(pallas_kv.shape, ref_kv.shape)
+    self.assertEqual(pallas_kv.shape, kv_cache_shape)
+    chex.assert_trees_all_close(pallas_out, ref_out, atol=0.2, rtol=0.2)
+    np.testing.assert_array_equal(
+        np.asarray(pallas_kv.astype(jnp.float32)),
+        np.asarray(ref_kv.astype(jnp.float32)),
+    )
+
+
+class PallasMosaicTpuSchedulerContractTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    if jax.default_backend() != "tpu":
+      self.skipTest("Only supported on TPUs.")
+
+  def test_cp_group_size_without_cp_rank_raises(self):
+    with self.assertRaisesRegex(
+        ValueError, "cp_rank must be provided when cp_group_size is set"
+    ):
+      pallas_mosaic_tpu._build_scheduler_and_extra_scalars(
+          cp_group_size=2,
+          cp_rank=None,
+          attention_scope=base.AttentionScope.CACHE_ONLY,
+      )
+
+  def test_cp_rank_without_cp_group_size_raises(self):
+    with self.assertRaisesRegex(
+        ValueError, "cp_group_size must be set when cp_rank is provided"
+    ):
+      pallas_mosaic_tpu._build_scheduler_and_extra_scalars(
+          cp_group_size=None,
+          cp_rank=jnp.int32(0),
+          attention_scope=base.AttentionScope.FULL,
+      )
+
+  def test_attention_scope_without_cp_group_size_raises(self):
+    with self.assertRaisesRegex(ValueError, "requires cp_group_size to be set"):
+      pallas_mosaic_tpu._build_scheduler_and_extra_scalars(
+          cp_group_size=None,
+          cp_rank=None,
+          attention_scope=base.AttentionScope.CACHE_ONLY,
+      )
+
+  def test_scalar_0d_cp_rank_reshaped_to_1d(self):
+    scheduler, extra_scalars = (
+        pallas_mosaic_tpu._build_scheduler_and_extra_scalars(
+            cp_group_size=2,
+            cp_rank=jnp.int32(1),
+            attention_scope=base.AttentionScope.CACHE_ONLY,
+        )
+    )
+    self.assertEqual(type(scheduler).__name__, "StripedCacheScheduler")
+    self.assertEqual(len(extra_scalars), 1)
+    self.assertEqual(extra_scalars[0].shape, (1,))
+
+
+class PallasMosaicTpuConfigTest(parameterized.TestCase):
+
+  def test_default_heuristics_config_leaves_block_sizes_none(self):
+    op_pallas = pallas_mosaic_tpu.PallasTpuBatchedRpa()
+    cfg = op_pallas._get_heuristics_config(None)  # pyrefly: ignore[bad-argument-type]
+    self.assertEqual(cfg, pallas_mosaic_tpu.Config())
+    self.assertIsNone(cfg.prefill_bq_sz)
+    self.assertIsNone(cfg.prefill_bq_c_sz)
+    self.assertIsNone(cfg.bkv_sz)
+    self.assertIsNone(cfg.decode_batch_size)
+    self.assertIsNone(cfg.prefill_batch_size)
+
+  def test_config_rejects_prefill_bq_c_sz_gt_prefill_bq_sz(self):
+    with self.assertRaises(ValueError):
+      pallas_mosaic_tpu.Config(
+          prefill_bq_sz=64,
+          prefill_bq_c_sz=128,
+          bkv_sz=512,
+          decode_batch_size=8,
+          prefill_batch_size=2,
+      )
+
+  @parameterized.parameters(
+      dict(bkv_sz=256),
+      dict(
+          prefill_bq_sz=128,
+          prefill_bq_c_sz=64,
+          bkv_sz=512,
+          decode_batch_size=8,
+      ),
+      dict(
+          prefill_bq_sz=128,
+          prefill_bq_c_sz=64,
+          decode_batch_size=8,
+          prefill_batch_size=2,
+      ),
+  )
+  def test_config_rejects_mixed_none_and_int_fields(self, **kwargs):
+    with self.assertRaisesRegex(ValueError, "either all None or all set"):
+      pallas_mosaic_tpu.Config(**kwargs)
 
 
 if __name__ == "__main__":

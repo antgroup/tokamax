@@ -27,7 +27,7 @@ from tokamax._src import quantization
 from tokamax._src.ops.ragged_dot import base
 from tokamax._src.ops.ragged_dot import pallas_mosaic_gpu
 from tokamax._src.ops.ragged_dot import (
-    pallas_mosaic_gpu_kernel_sm100_fp8_quant as sm100_fp8_quant,
+    pallas_mosaic_gpu_kernel_sm100_quant_x8 as sm100_quant_x8,
 )
 from tokamax._src.ops.ragged_dot import test_base
 
@@ -274,7 +274,7 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
         epilogue_quant_qtype=jnp.float8_e4m3fn,
         epilogue_quant_subchannel_size=sub,
     )
-    out = sm100_fp8_quant.ragged_dot_gpu_fp8_quant_blackwell_kernel(
+    out = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel(
         a, b, jnp.asarray(group_sizes), jnp.bfloat16, config, activation
     )
     self.assertIsInstance(out, qwix.QArray)
@@ -285,32 +285,45 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
     chex.assert_trees_all_close(
         actual[:count], expected[:count], atol=0.06, rtol=0.1
     )
-    out2 = sm100_fp8_quant.ragged_dot_gpu_fp8_quant_blackwell_kernel(
+    out2 = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel(
         a, b, jnp.asarray(group_sizes), jnp.bfloat16, config, activation
     )
     self.assertIsInstance(out2, qwix.QArray)
     chex.assert_trees_all_equal(out.qvalue, out2.qvalue)
     chex.assert_trees_all_equal(out.scale, out2.scale)
 
-  @parameterized.product(block_k=(128,), activation=(None, test_base.relu))
-  def test_relaxed_activation_subchannel(self, block_k, activation):
+  # A weight subchannel of 2x the activation subchannel gives the same scale
+  # shape as the packed [scale | x_sum] layout. The `float32` case checks that a
+  # plain float32-scale lhs outside the 2x shape takes the plain branch.
+  @parameterized.product(
+      case=(
+          (128, 256, jnp.bfloat16),
+          (128, 512, jnp.bfloat16),
+          (256, 512, jnp.bfloat16),
+          (128, 512, jnp.float32),
+      ),
+      block_k=(128,),
+      activation=(None, test_base.relu),
+  )
+  def test_relaxed_activation_subchannel(self, case, block_k, activation):
+    a_subchannel, weight_subchannel, dtype = case
     num_groups, m, k, n = 8, 512, 512, 512
     a, b, group_sizes = self._create_inputs(
         num_groups,
         m,
         k,
         n,
-        jnp.bfloat16,
+        dtype,
         use_as_qarray=False,
         quant_a_dtype=jnp.float8_e4m3fn,
-        a_tile_shape=(1, 128),
+        a_tile_shape=(1, a_subchannel),
         quant_b_dtype=jnp.int4,
-        b_tile_shape=(1, 512, 1),
+        b_tile_shape=(1, weight_subchannel, 1),
     )
     config = dataclasses.replace(
         _CONFIG, block_m=16, block_n=128, block_k=block_k
     )
-    out = sm100_fp8_quant.ragged_dot_gpu_fp8_quant_blackwell_kernel(
+    out = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel(
         a, b, jnp.asarray(group_sizes), jnp.bfloat16, config, activation
     )
     expected = test_base.ref(a, b, group_sizes, activation)
@@ -318,6 +331,43 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
     chex.assert_trees_all_close(
         out[:count], expected[:count], atol=0.01, rtol=0.005
     )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="odd_num_k_iters_1", num_k_iters=1),
+      dict(testcase_name="odd_num_k_iters_3", num_k_iters=3),
+      dict(testcase_name="even_num_k_iters_4", num_k_iters=4),
+      dict(testcase_name="odd_num_k_iters_5", num_k_iters=5),
+      dict(testcase_name="odd_num_k_iters_7", num_k_iters=7),
+  )
+  def test_multiple_tiles_per_sm(self, num_k_iters):
+    # m < 8192 selects the decode warpgroup config. Each SM runs at least four
+    # tiles and 20 k iterations, twice the 10 data stages that `_compute_stages`
+    # gives this config, so every barrier slot is reused across tiles.
+    block_m, block_n, block_k = 16, 128, 256
+    num_groups, m = 16, 1024
+    num_sms = jax.devices()[0].core_count
+    tiles_per_sm = max(4, (19 + num_k_iters) // num_k_iters)
+    n = block_n * (tiles_per_sm * num_sms // (m // block_m) + 1)
+    a, b, group_sizes = self._create_inputs(
+        num_groups,
+        m,
+        num_k_iters * block_k,
+        n,
+        jnp.bfloat16,
+        use_as_qarray=False,
+        quant_a_dtype=jnp.float8_e4m3fn,
+        a_tile_shape=(1, block_k),
+        quant_b_dtype=jnp.int4,
+        b_tile_shape=(1, block_k, 1),
+    )
+    config = dataclasses.replace(
+        _CONFIG, block_m=block_m, block_n=block_n, block_k=block_k
+    )
+    actual = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel(
+        a, b, jnp.asarray(group_sizes), jnp.bfloat16, config, None
+    )
+    expected = test_base.ref(a, b, group_sizes)
+    chex.assert_trees_all_close(actual, expected, atol=0.01, rtol=0.005)
 
   def _offline_permute_inputs(self, m=512):
     num_groups, k, n = 8, 1024, 512
@@ -357,7 +407,7 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
     config = dataclasses.replace(
         _CONFIG, block_m=32 if collective else 16, collective=collective
     )
-    kernel = sm100_fp8_quant.ragged_dot_gpu_fp8_quant_blackwell_kernel
+    kernel = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel
     expected = kernel(a, b, group_sizes, jnp.bfloat16, config, activation)
     actual = kernel(
         a,
@@ -432,7 +482,7 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
         epilogue_quant_qtype=jnp.float8_e4m3fn,
         epilogue_quant_subchannel_size=sub,
     )
-    out = sm100_fp8_quant.ragged_dot_gpu_fp8_quant_blackwell_kernel(
+    out = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel(
         a, b, group_sizes, jnp.bfloat16, config, activation
     )
     self.assertIsInstance(out, qwix.QArray)
@@ -469,7 +519,7 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
         epilogue_quant_qtype=jnp.float8_e4m3fn,
         epilogue_quant_subchannel_size=sub,
     )
-    out = sm100_fp8_quant.ragged_dot_gpu_fp8_quant_blackwell_kernel(
+    out = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel(
         a, b, group_sizes, jnp.bfloat16, config, None
     )
     self.assertIsInstance(out, qwix.QArray)
@@ -506,7 +556,7 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
         epilogue_quant_qtype=jnp.float8_e4m3fn,
         epilogue_quant_subchannel_size=128,
     )
-    out = sm100_fp8_quant.ragged_dot_gpu_fp8_quant_blackwell_kernel(
+    out = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel(
         a, b, group_sizes, jnp.bfloat16, config, activation
     )
     self.assertIsInstance(out, qwix.QArray)
@@ -543,7 +593,7 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
         epilogue_quant_qtype=jnp.float8_e4m3fn,
         epilogue_quant_subchannel_size=128,
     )
-    out = sm100_fp8_quant.ragged_dot_gpu_fp8_quant_blackwell_kernel(
+    out = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel(
         a, b, group_sizes, jnp.bfloat16, config, activation
     )
     self.assertIsInstance(out, qwix.QArray)
@@ -595,7 +645,7 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
     cfg_plain = dataclasses.replace(
         _CONFIG, block_m=16, block_n=128, block_k=128
     )
-    kernel = sm100_fp8_quant.ragged_dot_gpu_fp8_quant_blackwell_kernel
+    kernel = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel
 
     h_fused = kernel(a, w1, gs, jnp.bfloat16, cfg_fused, activation)
     self.assertIsInstance(h_fused, qwix.QArray)
@@ -630,7 +680,13 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
 
     def epi_qtype(lhs, rhs, pet):
       ba = pallas_mosaic_gpu.op.BoundArguments(
-          op, {"lhs": lhs, "rhs": rhs, "preferred_element_type": pet}
+          op,
+          {
+              "lhs": lhs,
+              "rhs": rhs,
+              "preferred_element_type": pet,
+              "ragged_dot_dimension_numbers": base.DEFAULT_RAGGED_DOT_DIM_NUMS,
+          },
       )
       return op._get_heuristics_config(ba).epilogue_quant_qtype
 
@@ -645,7 +701,13 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
 
     def epi_qtype_disabled(lhs, rhs, pet):
       ba = pallas_mosaic_gpu.op.BoundArguments(
-          op_disabled, {"lhs": lhs, "rhs": rhs, "preferred_element_type": pet}
+          op_disabled,
+          {
+              "lhs": lhs,
+              "rhs": rhs,
+              "preferred_element_type": pet,
+              "ragged_dot_dimension_numbers": base.DEFAULT_RAGGED_DOT_DIM_NUMS,
+          },
       )
       return op_disabled._get_heuristics_config(ba).epilogue_quant_qtype
 
@@ -722,7 +784,7 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
         epilogue_quant_qtype=None,
         epilogue_quant_subchannel_size=None,
     )
-    out = sm100_fp8_quant.ragged_dot_gpu_fp8_quant_blackwell_kernel(
+    out = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel(
         a, b, jnp.asarray(group_sizes), jnp.bfloat16, config, None
     )
     self.assertNotIsInstance(out, qwix.QArray)
@@ -771,7 +833,7 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
         epilogue_quant_qtype=None,
         epilogue_quant_subchannel_size=None,
     )
-    out = sm100_fp8_quant.ragged_dot_gpu_fp8_quant_blackwell_kernel(
+    out = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel(
         a_fused, b, jnp.asarray(group_sizes), jnp.bfloat16, config, None
     )
     self.assertNotIsInstance(out, qwix.QArray)
@@ -806,6 +868,113 @@ class PallasMosaicGpuKernelSm100I8QuantTest(_Sm100QuantTestBase):
         use_as_qarray,
         activation,
         task,
+    )
+
+
+class PallasMosaicGpuKernelSm100Bf16I8QuantTest(parameterized.TestCase):
+  """Tests for SM100 bf16 x int8 quantized ragged dot."""
+
+  def setUp(self):
+    if jax.default_backend() == "tpu":
+      self.skipTest("Not supported on TPUs.")
+    if not gpu_utils.is_sm100():
+      self.skipTest("Not supported on non-sm100 GPUs.")
+    super().setUp()
+
+  def _create_inputs(self, *, use_as_qarray: bool):
+    num_groups, m, k, n = 8, 512, 512, 512
+    ka, kb, kg = jax.random.split(
+        jax.random.key(sum(self._testMethodName.encode())), 3
+    )
+    a = (0.1 * jax.random.normal(ka, (m, k), dtype=jnp.float32)).astype(
+        jnp.bfloat16
+    )
+    b_bf16 = (
+        0.1 * jax.random.normal(kb, (num_groups, k, n), dtype=jnp.float32)
+    ).astype(jnp.bfloat16)
+    tiled_axes = {0: 1, 1: 256, 2: 1}
+    if use_as_qarray:
+      b = quantization.AsQArray(b_bf16, jnp.int8, tiled_axes=tiled_axes)
+    else:
+      b = qwix.quantize(b_bf16, jnp.int8, tiled_axes=tiled_axes)
+    group_sizes = jax.random.randint(
+        kg, (num_groups,), 0, m // num_groups, dtype=jnp.int32
+    )
+    return a, b, group_sizes
+
+  @parameterized.named_parameters(
+      dict(testcase_name="in_loop_k128", block_k=128),
+      dict(testcase_name="in_loop_k256", block_k=256),
+      dict(
+          testcase_name="in_loop_relu",
+          block_k=128,
+          activation=test_base.relu,
+      ),
+      dict(testcase_name="post_scale_k128", block_k=128, post_scale=True),
+      dict(testcase_name="post_scale_k256", block_k=256, post_scale=True),
+      dict(testcase_name="collective", block_k=128, collective=True),
+      dict(
+          testcase_name="collective_post_scale",
+          block_k=128,
+          collective=True,
+          post_scale=True,
+      ),
+  )
+  def test_bf16_xi8_configs(
+      self,
+      block_k,
+      collective=False,
+      post_scale=False,
+      activation=None,
+  ):
+    a, b, group_sizes = self._create_inputs(use_as_qarray=False)
+    config = pallas_mosaic_gpu.Config(
+        block_m=64,
+        block_n=128,
+        block_k=block_k,
+        num_stages=2,
+        split_k=1,
+        collective=collective,
+        post_scale=post_scale,
+    )
+    op = pallas_mosaic_gpu.PallasMosaicGpuRaggedDot(config=config)
+    actual = op(a, b, group_sizes=group_sizes, activation=activation)
+    expected = test_base.ref(a, b, group_sizes, activation)
+    count = int(sum(group_sizes))
+    chex.assert_trees_all_close(
+        actual[:count], expected[:count], atol=0.01, rtol=0.005
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="default_dims",
+          dims=base.DEFAULT_RAGGED_DOT_DIM_NUMS,
+          transpose_rhs=False,
+          use_as_qarray=True,
+      ),
+      dict(
+          testcase_name="trans_rhs",
+          dims=base.TRANS_RHS_RAGGED_DOT_DIM_NUMS,
+          transpose_rhs=True,
+          use_as_qarray=False,
+      ),
+  )
+  def test_bf16_xi8_default_heuristic(
+      self, dims, transpose_rhs, use_as_qarray
+  ):
+    a, b, group_sizes = self._create_inputs(use_as_qarray=use_as_qarray)
+    expected = test_base.ref(a, b, group_sizes)
+    rhs = b.mT if transpose_rhs else b
+    op = pallas_mosaic_gpu.PallasMosaicGpuRaggedDot()
+    actual = op(
+        a,
+        rhs,
+        group_sizes=group_sizes,
+        ragged_dot_dimension_numbers=dims,
+    )
+    count = int(sum(group_sizes))
+    chex.assert_trees_all_close(
+        actual[:count], expected[:count], atol=0.01, rtol=0.005
     )
 
 

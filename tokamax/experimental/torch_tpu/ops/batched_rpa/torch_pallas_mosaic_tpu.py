@@ -53,28 +53,36 @@ class _PallasMosaicTpuBatchedRpa(
   def deconstruct_config(  # pyrefly: ignore[bad-override]
       self, config: Config | None
   ) -> tuple[int, ...] | None:
-    """Deconstructs a Config object into a 7-int tuple for jax_op."""
+    """Deconstructs a Config into a 6-int tuple for jax_op, or None if unset.
+
+    Unset (`None`) block-size fields are encoded as `0`.
+    """
     if config is None:
       return None
-    assert len(dataclasses.fields(config)) == 7, (
-        f"Expected 7 fields in Config, got {len(dataclasses.fields(config))}."
+    assert len(dataclasses.fields(config)) == 6, (
+        f"Expected 6 fields in Config, got {len(dataclasses.fields(config))}."
     )
     return (
-        config.prefill_bq_sz,
-        config.prefill_bq_c_sz,
-        config.bkv_sz,
-        config.n_buffer,
-        config.decode_batch_size,
-        config.prefill_batch_size,
+        0 if config.prefill_bq_sz is None else config.prefill_bq_sz,
+        0 if config.prefill_bq_c_sz is None else config.prefill_bq_c_sz,
+        0 if config.bkv_sz is None else config.bkv_sz,
+        0 if config.decode_batch_size is None else config.decode_batch_size,
+        0 if config.prefill_batch_size is None else config.prefill_batch_size,
         _KV_LAYOUTS.index(config.kv_layout.upper()),
     )
 
   @override
   def reconstruct_config(self, *config_parts: Any) -> Config:
-    """Rebuilds the deconstructed 7-int tuple back into a Config."""
+    """Rebuilds the deconstructed 6-int tuple back into a Config.
+
+    Zero-valued block-size entries are restored as `None`.
+    """
     config = config_parts[0]
     assert config is not None, "Forward config not set."
-    return Config(*config[:6], kv_layout=_KV_LAYOUTS[config[6]])
+    return Config(
+        *(None if v == 0 else v for v in config[:5]),
+        kv_layout=_KV_LAYOUTS[config[5]],
+    )
 
   @override
   def op_impl_call(
@@ -237,6 +245,14 @@ class _PallasMosaicTpuBatchedRpa(
       return_residuals: bool = False,
       config: Config | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Runs the Pallas Mosaic TPU batched ragged paged attention kernel.
+
+    Note:
+      `kv_cache` (argument 3) is donated (`donate_argnums=(3,)`) and updated in
+      place to avoid copying the KV cache pool. The input `kv_cache` tensor
+      handle is left invalid after this call; callers must use the returned
+      `(out, kv_cache)` pair.
+    """
 
     assert self._torch_tokamax_op is not None, (
         "Forward op not registered. self.op_impl_jax was not set in the"

@@ -15,20 +15,24 @@
 
 import dataclasses
 from typing import Any, ClassVar
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import chex
 import jax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import fuser
 from jax.extend import backend
 import jax.numpy as jnp
 from tokamax._src import batching
 from tokamax._src import config as config_lib
 from tokamax._src import hlo_utils
 from tokamax._src import utils
+from tokamax._src.ops import fuser_adapter
 from tokamax._src.ops import op as op_lib
 from tokamax._src.ops.attention import arg_specs as attn_arg_specs
 from tokamax._src.ops.attention import base as attn_base
-from tokamax._src.ops.attention import pallas_triton as pl_attn
 from tokamax._src.ops.gated_linear_unit import arg_specs as glu_arg_specs
 from tokamax._src.ops.gated_linear_unit import base as glu_base
 from tokamax._src.ops.normalization import arg_specs as norm_arg_specs
@@ -36,6 +40,12 @@ from tokamax._src.ops.normalization import base as norm_base
 from tokamax._src.ops.ragged_dot import api
 from tokamax._src.ops.ragged_dot import arg_specs as ragged_dot_arg_specs
 from tokamax._src.ops.ragged_dot import base as ragged_dot_base
+from tokamax.ops import op_fusion
+
+try:
+  from tokamax._src.ops.attention import triton as triton_attn  # pylint: disable=g-import-not-at-top
+except ImportError:
+  triton_attn = None
 
 try:
   from tokamax._src.ops.ragged_dot import triton as triton_ragged_dot  # pylint: disable=g-import-not-at-top
@@ -109,6 +119,50 @@ class _DeviceRestrictedOp(_FakeOp):
     return False
 
 
+class NonFusibleOp(op_lib.Op[Any, jax.Array, None, _FakeOpConfig, Any]):
+  config_cls: ClassVar[type[_FakeOpConfig]] = _FakeOpConfig
+
+  def _fwd(self, x: jax.Array, y: jax.Array, *, return_residuals: bool, config):
+    del config
+    assert not return_residuals
+    assert x.shape == y.shape, f"{x.shape} != {y.shape}"
+    return x + y, None
+
+  def _get_heuristics_config(self, ba: op_lib.BoundArguments):
+    del ba  # Unused.
+    return _HEURISTICS_CONFIG
+
+
+class FusibleOp(op_lib.Op[Any, jax.Array, None, _FakeOpConfig, Any]):
+  config_cls: ClassVar[type[_FakeOpConfig]] = _FakeOpConfig
+  fusible_argnames: ClassVar[tuple[str, ...]] = ("x",)
+
+  def _fwd(
+      self,
+      x: jax.Array,
+      y: jax.Array | ragged_dot_base.GroupSizes,
+      *,
+      return_residuals: bool,
+      config,
+  ):
+    del config
+    assert not return_residuals
+    y_arr = jnp.asarray(y)
+    assert x.shape == y_arr.shape, f"{x.shape} != {y_arr.shape}"
+    return x + y_arr, None
+
+  def _get_heuristics_config(self, ba: op_lib.BoundArguments):
+    del ba  # Unused.
+    return _HEURISTICS_CONFIG
+
+  def _fusible_fwd(self, x_f, y, *, out_fusions=None, config):
+    assert isinstance(x_f, fuser.Fusion)
+    assert isinstance(y, jax.Array)
+    assert config == _HEURISTICS_CONFIG
+    out = x_f() + y
+    return out if out_fusions is None else out_fusions(out)
+
+
 class OpTest(parameterized.TestCase):
 
   def test_bind(self):
@@ -149,6 +203,282 @@ class OpTest(parameterized.TestCase):
       out = _DeviceRestrictedOp()(x, y)
     self.assertTrue(jnp.array_equal(out, x + y))
 
+  def test_fuser_unsupported_op_raises(self):
+    x = jnp.ones((2, 2))
+    y = jnp.ones((2, 2))
+    op = NonFusibleOp()
+
+    @fuser_adapter.fuse
+    def fused(x, y):
+      return op(x * 2, y)
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "does not support kernel fusion"
+    ):
+      fused(x, y)
+
+  def test_fuser_fusible_op(self):
+    self.assertIs(op_fusion.fuse, fuser_adapter.fuse)
+    x = jnp.arange(4, dtype=jnp.float32).reshape((2, 2))
+    y = jnp.ones((2, 2), dtype=jnp.float32)
+    op = FusibleOp()
+    self.assertTrue(jnp.array_equal(op(x, y), x + y))
+
+    @op_fusion.fuse
+    def fused(x, y):
+      return op(x * 2.0, y) - 1.0
+
+    self.assertTrue(jnp.array_equal(fused(x, y), (x * 2.0 + y) - 1.0))
+
+  def test_fuser_fusible_argnames_materializes_non_fusible_args(self):
+    x = jnp.arange(4, dtype=jnp.float32).reshape((2, 2))
+    y = jnp.ones((2, 2), dtype=jnp.float32)
+    op = FusibleOp()
+
+    @fuser_adapter.fuse
+    def fused(x, y):
+      return op(x * 2.0, y + 3.0) - 1.0
+
+    self.assertTrue(jnp.array_equal(fused(x, y), (x * 2.0 + (y + 3.0)) - 1.0))
+
+  def test_fuser_fusible_op_unwraps_group_sizes(self):
+    x = jnp.array([1, 2], dtype=jnp.int32)
+    y = jnp.array([10, 20], dtype=jnp.int32)
+    op = FusibleOp()
+
+    @fuser_adapter.fuse
+    def fused(x, y):
+      gs = ragged_dot_base.GroupSizes(y, (1, 1))
+      return op(x * 2, gs)
+
+    self.assertTrue(jnp.array_equal(fused(x, y), x * 2 + y))
+
+  def test_fuser_adapter_materialize(self):
+    arr = jnp.array([1.0, 2.0], dtype=jnp.float32)
+    fusion_leaf = fuser.Fusion(
+        func=lambda: arr * 3.0,
+        in_type=((), {}),
+        out_type=jax.ShapeDtypeStruct(arr.shape, arr.dtype),
+    )
+    out = fuser_adapter.materialize({"f": fusion_leaf, "a": arr, "n": None})
+    self.assertTrue(jnp.array_equal(out["f"], arr * 3.0))
+    self.assertTrue(jnp.array_equal(out["a"], arr))
+    self.assertIsNone(out["n"])
+
+  def test_fuser_adapter_push_pull_block_spec(self):
+    raw_type = jax.ShapeDtypeStruct((32, 32), jnp.float32)
+
+    def capture_out_fusion(epilogue):
+      captured = {}
+
+      def body(x_f, out_fusions=None):
+        captured["out"] = fuser_adapter.unpack_output_fusion(
+            out_fusions, raw_type
+        )
+        out = x_f()
+        return out if out_fusions is None else out_fusions(out)
+
+      fusible_fn = fuser.fusible(body, output_fusion_prefix=True)
+      fuser.fuse(lambda x: epilogue(fusible_fn(x)))(
+          jnp.ones((32, 32), jnp.float32)
+      )
+      return captured["out"]
+
+    # Layout-changing epilogue pushes transposed block_shape.
+    blocked_spec = pl.BlockSpec((16, 32), lambda i, j: (i, j))
+    out_fn, _, out_vals_type, _ = capture_out_fusion(lambda out: out.mT)
+    assert out_fn is not None and out_vals_type is not None
+    _, val_specs, [final_spec] = fuser_adapter.push_pull_block_spec(
+        out_fn, blocked_spec, out_vals_type, raw_type, grid_len=2
+    )
+    self.assertEqual(val_specs, ())
+    self.assertEqual(final_spec.block_shape, (32, 16))
+
+    with self.subTest(
+        "multi_output_epilogue_unpacks_and_pulls_mixed_dtypes_and_captured_bias"
+    ):
+      bias = jnp.ones((1, 32), jnp.float32)
+      out_dtype = jnp.bfloat16
+      # f(out) = (out + bias, out.astype(bf16))
+      raw_multi_function = lambda out: (out + bias, out.astype(out_dtype))
+
+      multi_fn, multi_vals, multi_vals_type, out_inits = capture_out_fusion(
+          raw_multi_function
+      )
+      assert multi_fn is not None
+      assert multi_vals is not None and multi_vals_type is not None
+      self.assertLen(out_inits, 2)
+      self.assertEqual(out_inits[1].dtype, out_dtype)
+      pulled_multi_fn, multi_val_specs, multi_specs = (
+          fuser_adapter.push_pull_block_spec(
+              multi_fn, blocked_spec, multi_vals_type, raw_type, grid_len=2
+          )
+      )
+      # 1 pulled input spec for `bias`, and 2 pushed output specs for the two
+      # epilogue outputs.
+      self.assertLen(multi_val_specs, 1)
+      self.assertLen(multi_specs, 2)
+      multi_tile = jnp.full((16, 32), 2.0, dtype=jnp.float32)
+      out0, out1 = pulled_multi_fn((0, 0), (), multi_vals, multi_tile)
+      # out0 assertion
+      self.assertTrue(jnp.allclose(out0, multi_tile + 1.0))
+
+      # out1 assertion
+      self.assertEqual(out1.dtype, jnp.bfloat16)
+      self.assertTrue(jnp.allclose(out1, multi_tile))
+
+    with self.subTest("empty_output_epilogue_raises_value_error"):
+
+      def empty_epilogue(_: jax.Array, /) -> tuple[jax.Array, ...]:
+        return ()
+
+      empty_fusion = fuser.Fusion(empty_epilogue, ((raw_type,), {}), ())
+      with self.assertRaisesRegex(ValueError, "at least one output"):
+        fuser_adapter.unpack_output_fusion(empty_fusion, raw_type)
+
+    # Reconvergent RMSNorm epilogue with BoundedSlice succeeds and matches ref.
+    bounded_spec = pl.BlockSpec(
+        (pl.BoundedSlice(16), 32), lambda i, j: (pl.ds(i * 16, 16), j)
+    )
+    w = jnp.arange(32, dtype=jnp.float32).reshape((1, 32))
+    rms_fn = lambda out: (
+        out
+        * jax.lax.rsqrt(jnp.mean(jnp.square(out), axis=-1, keepdims=True) + 1.0)
+        * w
+    )
+    out_fn, out_vals, out_vals_type, _ = capture_out_fusion(rms_fn)
+    assert out_fn is not None
+    assert out_vals is not None and out_vals_type is not None
+    pulled_fn, val_specs, [final_spec] = fuser_adapter.push_pull_block_spec(
+        out_fn, bounded_spec, out_vals_type, raw_type, grid_len=2
+    )
+    self.assertLen(val_specs, 1)
+    self.assertEqual(final_spec.block_shape, (pl.BoundedSlice(16), 32))
+    tile = jnp.full((16, 32), 2.0, dtype=jnp.float32)
+    self.assertTrue(
+        jnp.allclose(pulled_fn((0, 0), (), out_vals, tile)[0], rms_fn(tile))
+    )
+
+    # Simulate pre-0.12.1 JAX rejecting unreduced full-axis strict DAG pulls.
+    orig_pull = fuser.pull_block_spec
+
+    def legacy_pull(fn, out_block_specs, *, strict_mode=True, **kwargs):
+      first_spec = (
+          out_block_specs[0]
+          if isinstance(out_block_specs, tuple)
+          else out_block_specs
+      )
+      if strict_mode and first_spec in (bounded_spec, spec_3d):
+        raise ValueError("Fusion contains a DAG, cannot uniquely pull")
+      return orig_pull(fn, out_block_specs, strict_mode=strict_mode, **kwargs)
+
+    raw_3d = jax.ShapeDtypeStruct((16, 32, 32), jnp.float32)
+    spec_3d = pl.BlockSpec((16, 16, 16), lambda i, j, k: (i, j, k))
+    captured_3d = {}
+
+    def body_3d(x_f, out_fusions=None):
+      captured_3d["out"] = fuser_adapter.unpack_output_fusion(
+          out_fusions, raw_3d
+      )
+      out = x_f()
+      return out if out_fusions is None else out_fusions(out)
+
+    fusible_3d = fuser.fusible(body_3d, output_fusion_prefix=True)
+    fuser.fuse(lambda x: (lambda y: y + jnp.swapaxes(y, 1, 2))(fusible_3d(x)))(
+        jnp.ones((16, 32, 32), jnp.float32)
+    )
+    swap_out_fn, _, swap_vals_type, _ = captured_3d["out"]
+    assert swap_out_fn is not None and swap_vals_type is not None
+
+    with mock.patch.object(fuser, "pull_block_spec", side_effect=legacy_pull):
+      fb_fn, fb_val_specs, [fb_spec] = fuser_adapter.push_pull_block_spec(
+          out_fn, bounded_spec, out_vals_type, raw_type, grid_len=2
+      )
+      self.assertLen(fb_val_specs, 1)
+      self.assertEqual(fb_spec.block_shape, (pl.BoundedSlice(16), 32))
+      self.assertTrue(
+          jnp.allclose(fb_fn((0, 0), (), out_vals, tile)[0], rms_fn(tile))
+      )
+
+      with self.assertRaises(ValueError):
+        fuser_adapter.push_pull_block_spec(
+            swap_out_fn, spec_3d, swap_vals_type, raw_3d, grid_len=3
+        )
+
+    # Unsound same-shape epilogues raise ValueError rather than falling back.
+    v_type = (jax.ShapeDtypeStruct((16, 16), jnp.float32),)
+    sub_spec = pl.BlockSpec((16, 16), lambda i, j: (i, j))
+    dus_out_fn = lambda vals, out: (
+        jax.lax.dynamic_update_slice(out, vals[0], (0, 0)),
+    )
+    with self.assertRaisesRegex(ValueError, "Inconsistent block specs"):
+      fuser_adapter.push_pull_block_spec(
+          dus_out_fn, sub_spec, v_type, raw_type, grid_len=2
+      )
+
+    bad_out_fn, _, bad_vals_type, _ = capture_out_fusion(
+        lambda out: out + out.T
+    )
+    assert bad_out_fn is not None and bad_vals_type is not None
+    with self.assertRaises(ValueError):
+      fuser_adapter.push_pull_block_spec(
+          bad_out_fn, sub_spec, bad_vals_type, raw_type, grid_len=2
+      )
+
+  def test_op_fusion_context_nested_and_inner_unfused_op(self):
+    x = jnp.arange(4, dtype=jnp.float32).reshape((2, 2))
+    y = jnp.ones((2, 2), dtype=jnp.float32)
+
+    class CompositeFusibleOp(
+        op_lib.Op[Any, jax.Array, None, _FakeOpConfig, Any]
+    ):
+      config_cls: ClassVar[type[_FakeOpConfig]] = _FakeOpConfig
+
+      def _fwd(
+          self, x: jax.Array, y: jax.Array, *, return_residuals: bool, config
+      ):
+        del config
+        assert not return_residuals
+        assert x.shape == y.shape, f"{x.shape} != {y.shape}"
+        return x + y, None
+
+      def _get_heuristics_config(self, ba: op_lib.BoundArguments):
+        del ba  # Unused.
+        return _HEURISTICS_CONFIG
+
+      def _fusible_fwd(self, x_f, y_f, *, out_fusions=None, config):
+        del config
+        assert not fuser_adapter.in_op_fusion_context()
+        assert isinstance(x_f, fuser.Fusion)
+        assert isinstance(y_f, fuser.Fusion)
+        # Calling an unfused helper `Op` inside `_fusible_fwd` must run its
+        # normal `_fwd` path rather than treating it as a nested fusible.
+        out = NonFusibleOp()(x_f(), y_f())
+        return out if out_fusions is None else out_fusions(out)
+
+    op = CompositeFusibleOp()
+    self.assertFalse(fuser_adapter.in_op_fusion_context())
+
+    @fuser_adapter.fuse(static_argnames=("scale",))
+    def inner_fused(x, y, *, scale: float):
+      self.assertTrue(fuser_adapter.in_op_fusion_context())
+      return op(x * scale, y)
+
+    @fuser_adapter.fuse
+    def outer_fused(x, y):
+      self.assertTrue(fuser_adapter.in_op_fusion_context())
+      out = inner_fused(x, y, scale=2.0) - 1.0
+      self.assertTrue(fuser_adapter.in_op_fusion_context())
+      return out
+
+    self.assertTrue(
+        jnp.array_equal(outer_fused(x, y), (x * 2.0 + y) - 1.0)
+    )
+    self.assertTrue(
+        jnp.array_equal(jax.jit(outer_fused)(x, y), (x * 2.0 + y) - 1.0)
+    )
+    self.assertFalse(fuser_adapter.in_op_fusion_context())
+
 
 class BoundArgumentsTest(parameterized.TestCase):
 
@@ -188,6 +518,131 @@ class BoundArgumentsTest(parameterized.TestCase):
     with config_lib.autotuning_cache_miss_fallback("error"):
       with self.assertRaisesRegex(ValueError, "No config found"):
         _ = ba.default_config
+
+  def test_per_op_autotuning_cache_miss_fallback(self):
+    cache = _FakeOp().get_autotuning_cache()
+    cache.clear()
+    self.addCleanup(cache.clear)
+    x = jnp.zeros((1, 2), dtype=jnp.float32)
+    y = jnp.ones((1, 2), dtype=jnp.float32)
+    ba = _FakeOp().bind(x, y)
+    expected_key = repr(ba.autotuning_cache_key)
+
+    # Per-op 'error' overrides global 'heuristics'.
+    strict_op = _FakeOp(autotuning_cache_miss_fallback="error")
+    with config_lib.autotuning_cache_miss_fallback("heuristics"):
+      with self.assertRaisesRegex(ValueError, "No config found"):
+        strict_op(x, y)
+
+    # Explicit manual config and NullConfig ops bypass cache-miss errors.
+    manual_config = _FakeOpConfig(7)
+    manual_op = _FakeOp(
+        config=manual_config, autotuning_cache_miss_fallback="error"
+    )
+    self.assertIs(manual_op.bind(x, y).default_config, manual_config)
+
+    class _NullConfigOp(
+        op_lib.Op[Any, jax.Array, None, op_lib.NullConfig, Any]
+    ):
+
+      def _fwd(self, a: jax.Array, b: jax.Array, *, return_residuals, config):
+        del return_residuals, config
+        return a + b, None
+
+    self.assertTrue(
+        jnp.array_equal(
+            _NullConfigOp(autotuning_cache_miss_fallback="error")(x, y), x + y
+        )
+    )
+
+    # Default None and 'heuristics' (including empty cache entries) warn with
+    # the key needed to match.
+    for fallback, global_fb in ((None, "heuristics"), ("heuristics", "error")):
+      op = _FakeOp(autotuning_cache_miss_fallback=fallback)
+      with config_lib.autotuning_cache_miss_fallback(global_fb):
+        with self.assertLogs(level="WARNING") as logs:
+          self.assertIs(op.bind(x, y).default_config, _HEURISTICS_CONFIG)
+      msg = "\n".join(logs.output)
+      self.assertIn(expected_key, msg)
+      self.assertIn("heuristics", msg)
+
+    cache[ba.autotuning_cache_key] = op_lib.AutotuningData({})
+    with self.assertLogs(level="WARNING") as logs:
+      self.assertIs(ba.default_config, _HEURISTICS_CONFIG)
+    self.assertIn(expected_key, "\n".join(logs.output))
+    cache.clear()
+
+    # Per-op 'autotune' overrides global 'error', warns against production use
+    # with key + selected config, and populates the shared cache.
+    autotune_op = _FakeOp(autotuning_cache_miss_fallback="autotune")
+    with config_lib.autotuning_cache_miss_fallback("error"):
+      with self.assertLogs(level="WARNING") as logs:
+        tuned_cfg = autotune_op.bind(x, y).default_config
+    self.assertIn(tuned_cfg, ba.autotuning_configs)
+    msg = "\n".join(logs.output)
+    for token in (
+        "experimentation",
+        "not in production",
+        "start-up time",
+        "not persisted",
+        expected_key,
+        str(tuned_cfg),
+    ):
+      self.assertIn(token, msg)
+
+    # Once cached, strict op hits the shared cache without warnings.
+    with self.assertNoLogs(level="WARNING"):
+      self.assertEqual(strict_op.bind(x, y).default_config, tuned_cfg)
+
+    # Invalid value raises ValueError; BOUND_ARGS_ADAPTER roundtrips the field.
+    invalid_op = _FakeOp(autotuning_cache_miss_fallback="invalid")  # type: ignore[arg-type]
+    with self.assertRaisesRegex(
+        ValueError, "Invalid `autotuning_cache_miss_fallback`"
+    ):
+      _ = invalid_op.bind(x, y).default_config
+
+    ba_rt = op_lib.BOUND_ARGS_ADAPTER.validate_json(
+        op_lib.BOUND_ARGS_ADAPTER.dump_json(strict_op.bind(x, y))
+    )
+    self.assertEqual(ba_rt.op.autotuning_cache_miss_fallback, "error")
+
+  def test_per_op_autotuning_cache_miss_fallback_vjp_and_fusion(self):
+    class _VjpOp(_FakeOp):
+
+      def _fwd(self, x: jax.Array, y: jax.Array, *, return_residuals, config):
+        del return_residuals, config
+        return x + y, None
+
+    fwd_cache = _VjpOp().get_autotuning_cache()
+    sub_cache = _FakeOp().get_autotuning_cache()
+    fusible_cache = FusibleOp().get_autotuning_cache()
+    for c in (fwd_cache, sub_cache, fusible_cache):
+      c.clear()
+      self.addCleanup(c.clear)
+
+    x = jnp.zeros((2, 2), dtype=jnp.float32)
+    y = jnp.ones((2, 2), dtype=jnp.float32)
+
+    # Pre-bound VJP closure propagates `.replace(...)` fallback to sub-ops.
+    vjp = lambda _r, _o, dy, a, b: (_FakeOp()(dy, a), _FakeOp()(dy, b))
+    base_op = _VjpOp(vjp=vjp)
+    base_op.bind(x, y, return_residuals=True).autotune({_AUTOTUNE_CONFIG})
+
+    strict_op = base_op.replace(autotuning_cache_miss_fallback="error")
+    with self.assertRaisesRegex(ValueError, "No config found"):
+      jax.jit(jax.grad(lambda a, b: strict_op(a, b).sum(), (0, 1)))(x, y)
+
+    _FakeOp().bind(x, x).autotune({_AUTOTUNE_CONFIG})
+    dx, dy = jax.jit(jax.grad(lambda a, b: strict_op(a, b).sum(), (0, 1)))(x, y)
+    self.assertEqual((dx.shape, dy.shape), (x.shape, y.shape))
+
+    # Fusible op enforces per-op fallback inside `@op_fusion.fuse`.
+    strict_fusible = FusibleOp(autotuning_cache_miss_fallback="error")
+    fused = op_fusion.fuse(lambda a, b: strict_fusible(a * 2.0, b))
+    with self.assertRaisesRegex(ValueError, "No config found"):
+      fused(x, y)
+    FusibleOp().bind(x, y).autotune({_HEURISTICS_CONFIG})
+    self.assertTrue(jnp.array_equal(fused(x, y), x * 2.0 + y))
 
   def test_cached_autotuning_data_cross_compile(self):
     op = _FakeOp()
@@ -271,11 +726,21 @@ class BoundArgumentsTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       ("attention", attn_base.DotProductAttention(), _ATTN_ARG_SPECS),
-      ("pl_attn", pl_attn.PallasTritonFlashAttention(), _ATTN_ARG_SPECS),
-      (
-          "pl_attn_stable_softmax",
-          pl_attn.PallasTritonFlashAttention(use_stable_softmax=True),
-          _ATTN_ARG_SPECS,
+      *(
+          ()
+          if triton_attn is None
+          else (
+              (
+                  "triton_attn",
+                  triton_attn.TritonFlashAttention(),
+                  _ATTN_ARG_SPECS,
+              ),
+              (
+                  "triton_attn_stable_softmax",
+                  triton_attn.TritonFlashAttention(use_stable_softmax=True),
+                  _ATTN_ARG_SPECS,
+              ),
+          )
       ),
       ("glu", glu_base.GatedLinearUnit(), _GLU_ARG_SPECS),
       ("normalization", norm_base.Normalization(), _NORM_ARG_SPECS),
@@ -335,6 +800,77 @@ class BoundArgumentsTest(parameterized.TestCase):
 
     with config_lib.ignore_autotuning_cache(False):
       self.assertIsNotNone(ba.cached_autotuning_data)
+
+  def test_vjp_arg_spec_preserves_batched_shape_dtype(self):
+    vjp_op = attn_base.DotProductAttentionVjp()
+    attn_op = attn_base.DotProductAttention(vjp=vjp_op)
+    q = _bsd((4, 16, 4, 32), jnp.bfloat16, vmap_axes=(0,))
+    derived_vjp_spec = attn_op.bind(q, q, q).vjp_arg_spec
+
+    f, x = op_lib.benchmarking.standardize_function(
+        attn_op, q, q, q, mode="forward_and_vjp", seed=None
+    )
+    bound_args = hlo_utils.get_bound_args(jax.jit(f).lower(x))
+    [actual_vjp_ba] = [ba for ba in bound_args if ba.op == vjp_op]
+    self.assertEqual(derived_vjp_spec, dict(actual_vjp_ba.arguments))
+
+  def test_residual_checkpoint_name(self):
+    base_op = attn_base.DotProductAttention(
+        vjp=attn_base.DotProductAttentionVjp()
+    )
+    op_named = base_op.replace(residual_checkpoint_name="context")
+    self.assertEqual(op_named._cache_key_op(), base_op._cache_key_op())
+    self.assertNotEqual(op_named, base_op)
+
+    q = jnp.ones((2, 16, 4, 8), jnp.float32)
+    k = jnp.ones((2, 16, 4, 8), jnp.float32)
+    v = jnp.ones((2, 16, 4, 8), jnp.float32)
+    remat_saved = jax.checkpoint(
+        op_named,
+        policy=jax.checkpoint_policies.save_only_these_names("context"),
+    )
+    remat_other = jax.checkpoint(
+        op_named,
+        policy=jax.checkpoint_policies.save_only_these_names("other"),
+    )
+
+    saved_shapes = [
+        x.shape
+        for x in jax.tree.leaves(jax.vjp(remat_saved, q, k, v)[1])
+        if isinstance(x, jax.Array)
+    ]
+    other_shapes = [
+        x.shape
+        for x in jax.tree.leaves(jax.vjp(remat_other, q, k, v)[1])
+        if isinstance(x, jax.Array)
+    ]
+    self.assertIn((2, 4, 16), saved_shapes)
+    self.assertNotIn((2, 4, 16), other_shapes)
+    self.assertGreater(len(saved_shapes), len(other_shapes))
+    self.assertGreater(saved_shapes.count(q.shape), other_shapes.count(q.shape))
+
+    grads = jax.grad(
+        lambda q, k, v: jnp.sum(remat_saved(q, k, v)), argnums=(0, 1, 2)
+    )(q, k, v)
+    ref_grads = jax.grad(
+        lambda q, k, v: jnp.sum(base_op(q, k, v)), argnums=(0, 1, 2)
+    )(q, k, v)
+    chex.assert_trees_all_close(grads, ref_grads, atol=1e-5)
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "`residual_checkpoint_name` requires `vjp`"
+    ):
+      _FakeOp(residual_checkpoint_name="context")(
+          jnp.ones((2, 2)), jnp.ones((2, 2))
+      )
+
+    # HLO metadata strips `vjp=None` and must also clear
+    # `residual_checkpoint_name` so deserialized ops remain callable.
+    bound_args = hlo_utils.get_bound_args(jax.jit(op_named).lower(q, k, v))
+    [deserialized_ba] = [
+        ba for ba in bound_args if isinstance(ba.op, type(op_named))
+    ]
+    self.assertIsNone(deserialized_ba.op.residual_checkpoint_name)
 
 
 if __name__ == "__main__":
