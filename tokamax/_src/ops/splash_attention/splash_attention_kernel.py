@@ -402,6 +402,9 @@ class SplashConfig:
   # uses the fewest double-buffered ring slots (1, 2, or 3) needed to separate
   # aliased revisits by at least 3 grid steps.
   dq_reduction_steps: int | None = None
+  # Accumulate HBM dQ reduction buffers in float32 before the final cast to
+  # `_unquantized_dtype(q)`.
+  dq_accum_float32: bool = False
   # An experimental scheduler that sometimes produces better softmax overlap.
   use_experimental_scheduler: bool = False
   # Skip the wasted causal-diagonal work. Bit-exact: the output, dQ, dK and dV
@@ -2382,8 +2385,11 @@ def _splash_attention_forward_single(
       log = jnp.log2 if config.use_base2_exp else jnp.log
 
       l = init_if_empty(residual_rows(l_linear), 1.0)
-      logsumexp = max_logits + log(l)
-      out = (out / l[..., None]).astype(out.dtype)
+      l_safe = jnp.where(l == 0.0, 1.0, l)
+      logsumexp = jnp.where(l == 0.0, -jnp.inf, max_logits + log(l_safe))
+      out = jnp.where(l[..., None] == 0.0, 0.0, out / l_safe[..., None]).astype(
+          out.dtype
+      )
   else:
     # If we're not saving residuals, then we can't fuse the reciprocal
     # out of the kernel.
@@ -4109,11 +4115,12 @@ def _splash_attention_bwd_dkv_single(
       dq_slots = _dq_ring_slots(dq_revisit_stride)
       dq_pipeline_mode = pl.Buffered(2)
 
+    dq_dtype = jnp.float32 if config.dq_accum_float32 else _unquantized_dtype(q)
     if dq_slots == 1:
       dq_spec = pl.BlockSpec(
           (None, bq, head_dim_qk), o_index_map, pipeline_mode=dq_pipeline_mode
       )
-      dq_shape = jax.ShapeDtypeStruct(q.shape, _unquantized_dtype(q))
+      dq_shape = jax.ShapeDtypeStruct(q.shape, dq_dtype)
     else:
       if group_dkv_by_kv_head:
         dq_index_map = lambda kv_h, g, qh_local, r, c, *_: (
@@ -4136,16 +4143,17 @@ def _splash_attention_bwd_dkv_single(
           dq_index_map,
           pipeline_mode=dq_pipeline_mode,
       )
-      dq_shape = jax.ShapeDtypeStruct(
-          (dq_slots, *q.shape), _unquantized_dtype(q)
-      )
+      dq_shape = jax.ShapeDtypeStruct((dq_slots, *q.shape), dq_dtype)
     dq_alias_spec = dq_spec
     dq = jnp.zeros_like(dq_shape)
   else:
     dq_index_map = unravel(lambda h, i, j: (j, h, i, 0))
     dq_spec = pl.BlockSpec((None, None, bq, head_dim_qk), dq_index_map)
-    # Only accumulate in fp32 if there's a small number of reduction steps.
-    if _is_fp8(q):
+    # Use float32 when requested or for non-FP8 inputs with more than 4 KV
+    # steps.
+    if config.dq_accum_float32:
+      q_dtype = jnp.float32
+    elif _is_fp8(q):
       q_dtype = jnp.bfloat16
     else:
       q_dtype = q.dtype if kv_steps <= 4 else jnp.float32
@@ -4493,6 +4501,7 @@ def _splash_attention_bwd(
         k_dq,
         k_dq_scales,
     ) = res
+  logsumexp = jnp.where(jnp.isneginf(logsumexp), 1e30, logsumexp)
 
   do_dp, do_dp_scales = base.apply_quantization(
       do,
@@ -4559,7 +4568,8 @@ def _splash_attention_bwd(
         - logsumexp_[..., None].astype(jnp.float32)
     )
     dsinks = jnp.sum(  # pyrefly: ignore[bad-argument-type]
-        sinks_exp.astype(o.dtype) * o * do, axis=(-1, -2)
+        sinks_exp * o.astype(jnp.float32) * do.astype(jnp.float32),
+        axis=(-1, -2),
     ).astype(sinks.dtype)
   # Match the signature of the fwd function.
   assert dq is not None

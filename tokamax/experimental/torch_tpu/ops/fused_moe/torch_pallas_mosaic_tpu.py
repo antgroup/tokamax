@@ -14,16 +14,43 @@
 # ==============================================================================
 """Tokamax operator wrapper for Pallas Mosaic TPU Fused MoE."""
 
+import dataclasses
 from typing import Any, override
 
 import jax
 import numpy as np
+from tokamax._src.ops.experimental.fused_moe import host as jax_host
 from tokamax._src.ops.experimental.fused_moe import kernel as jax_kernel
 from tokamax._src.ops.experimental.fused_moe import pallas_mosaic_tpu as jax_pallas_mosaic_tpu
 from tokamax.experimental.torch_tpu.ops.fused_moe import torch_base
 import torch
 
 Config = jax_pallas_mosaic_tpu.Config
+
+
+def _encode_slab_scatter(slab_scatter: str | None) -> int:
+  """Config.slab_scatter as an int: its SLAB_SCATTER_MODES index, -1 if None."""
+  if slab_scatter is None:
+    return -1
+  if slab_scatter not in jax_host.SLAB_SCATTER_MODES:
+    raise ValueError(
+        f"slab_scatter={slab_scatter!r}; expected one of"
+        f" {jax_host.SLAB_SCATTER_MODES} or None"
+    )
+  return jax_host.SLAB_SCATTER_MODES.index(slab_scatter)
+
+
+def _decode_slab_scatter(code: int) -> str | None:
+  """Inverse of _encode_slab_scatter."""
+  return None if code < 0 else jax_host.SLAB_SCATTER_MODES[int(code)]
+
+
+def _encode_optional_bool(val: bool | None) -> int:
+  return -1 if val is None else int(bool(val))
+
+
+def _decode_optional_bool(code: int) -> bool | None:
+  return None if code < 0 else bool(code)
 
 
 class _PallasMosaicTpuFusedMoe(
@@ -41,38 +68,85 @@ class _PallasMosaicTpuFusedMoe(
   @override
   def deconstruct_config(
       self, config: Config | tuple[Any, ...] | list[Any] | None
-  ) -> tuple[int, int, int, int, int] | None:
-    """Converts Config into a 5-int tuple for jax_op static_argnums."""
+  ) -> tuple[int, int, int, int, int, int, int] | None:
+    """Converts Config into a 7-int tuple for jax_op static_argnums.
+
+    slab_scatter is encoded as its index in host.SLAB_SCATTER_MODES, or -1
+    for None. sc_combine_gather is encoded as -1 (None), 0 (False), or 1
+    (True). 5- and 6-field tuples/lists are also accepted.
+    """
     if config is None:
       return None
     if isinstance(config, Config):
+      assert len(dataclasses.fields(config)) == 7, (
+          "Update deconstruct_config/reconstruct_config when Config fields"
+          " change."
+      )
       capacity = config.capacity
       block = config.block
       ragged_stride = config.ragged_stride
       rhs_qb = config.rhs_qb
       sharded_plan = config.sharded_plan
+      slab_scatter = _encode_slab_scatter(config.slab_scatter)
+      sc_combine_gather = _encode_optional_bool(config.sc_combine_gather)
     else:
-      capacity, block, ragged_stride, rhs_qb, sharded_plan = config
+      if len(config) not in (5, 6, 7):
+        raise ValueError(
+            f"Expected a 5-, 6-, or 7-element config tuple; got {len(config)}"
+        )
+      (
+          capacity,
+          block,
+          ragged_stride,
+          rhs_qb,
+          sharded_plan,
+          slab_scatter,
+          sc_combine_gather,
+      ) = (*config, -1, -1)[:7]
+      if slab_scatter is None or isinstance(slab_scatter, str):
+        slab_scatter = _encode_slab_scatter(slab_scatter)
+      if sc_combine_gather is None or isinstance(sc_combine_gather, bool):
+        sc_combine_gather = _encode_optional_bool(sc_combine_gather)
     return (
         int(capacity),
         -1 if block is None else int(block),
         -1 if ragged_stride is None else int(ragged_stride),
         -1 if rhs_qb is None else int(rhs_qb),
         int(bool(sharded_plan)),
+        int(slab_scatter),
+        int(sc_combine_gather),
     )
 
   @override
   def reconstruct_config(self, *config_parts: Any) -> Config:
-    """Rebuilds the 5-int tuple back into a Config."""
+    """Rebuilds a 5-, 6-, or 7-int tuple back into a Config."""
     config = config_parts[0]
     assert config is not None, "Config not set."
-    capacity, block, ragged_stride, rhs_qb, sharded_plan = config
+    assert len(dataclasses.fields(Config)) == 7, (
+        "Update deconstruct_config/reconstruct_config when Config fields"
+        " change."
+    )
+    if len(config) not in (5, 6, 7):
+      raise ValueError(
+          f"Expected a 5-, 6-, or 7-element config tuple; got {len(config)}"
+      )
+    (
+        capacity,
+        block,
+        ragged_stride,
+        rhs_qb,
+        sharded_plan,
+        slab_scatter,
+        sc_combine_gather,
+    ) = (*config, -1, -1)[:7]
     return Config(
         capacity=int(capacity),
         block=None if block < 0 else int(block),
         ragged_stride=None if ragged_stride < 0 else int(ragged_stride),
         rhs_qb=None if rhs_qb < 0 else int(rhs_qb),
         sharded_plan=bool(sharded_plan),
+        slab_scatter=_decode_slab_scatter(slab_scatter),
+        sc_combine_gather=_decode_optional_bool(sc_combine_gather),
     )
 
   @override

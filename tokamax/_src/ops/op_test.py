@@ -25,10 +25,16 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import fuser
 from jax.extend import backend
 import jax.numpy as jnp
+import numpy as np
 from tokamax._src import batching
+from tokamax._src import benchmarking
 from tokamax._src import config as config_lib
+from tokamax._src import device_context
 from tokamax._src import hlo_utils
 from tokamax._src import utils
+from tokamax._src.autotuning import api as autotuning_api
+from tokamax._src.autotuning import autotuner
+from tokamax._src.autotuning import cache as cache_lib
 from tokamax._src.ops import fuser_adapter
 from tokamax._src.ops import op as op_lib
 from tokamax._src.ops.attention import arg_specs as attn_arg_specs
@@ -119,6 +125,103 @@ class _DeviceRestrictedOp(_FakeOp):
     return False
 
 
+class _DeviceRestrictedVjpOp(_DeviceRestrictedOp):
+
+  def _fwd(
+      self,
+      x: jax.Array,
+      y: jax.Array,
+      *,
+      return_residuals: bool,
+      config: _FakeOpConfig,
+  ) -> tuple[jax.Array, None]:
+    del return_residuals, config
+    return _DeviceRestrictedOp()(x, y), None
+
+
+class _TpuGen5Vjp(
+    op_lib.Op[Any, tuple[jax.Array, jax.Array], None, _FakeOpConfig, Any]
+):
+  config_cls: ClassVar[type[_FakeOpConfig]] = _FakeOpConfig
+
+  def _fwd(
+      self,
+      residuals: jax.Array,
+      out: jax.Array,
+      dout: jax.Array,
+      x: jax.Array,
+      y: jax.Array,
+      *,
+      return_residuals: bool,
+      config,
+  ):
+    del residuals, out, x, y, return_residuals, config
+    abstract_device = jax.sharding.get_abstract_mesh().abstract_device
+    assert abstract_device is not None
+    assert abstract_device.device_kind == "TPU7x"
+    assert isinstance(abstract_device.num_cores, int) or (
+        jax.sharding.AxisType.Explicit
+        in jax.sharding.get_abstract_mesh().axis_types
+    )
+    grad = dout + jnp.zeros(dout.shape, dout.dtype)
+    return (grad, grad), None
+
+  def _get_heuristics_config(self, ba: op_lib.BoundArguments):
+    del ba
+    return _HEURISTICS_CONFIG
+
+  def supported_on(self, device: jax.Device) -> bool:
+    return device.platform == "tpu" and device.device_kind == "TPU7x"
+
+
+class _TpuGen5Op(op_lib.Op[Any, jax.Array, jax.Array, _FakeOpConfig, Any]):
+  config_cls: ClassVar[type[_FakeOpConfig]] = _FakeOpConfig
+  fusible_argnames: ClassVar[tuple[str, ...]] = ("x",)
+
+  def _fwd(self, x: jax.Array, y: jax.Array, *, return_residuals: bool, config):
+    del config
+    abstract_device = jax.sharding.get_abstract_mesh().abstract_device
+    assert abstract_device is not None
+    assert abstract_device.device_kind == "TPU7x"
+    assert isinstance(abstract_device.num_cores, int) or (
+        jax.sharding.AxisType.Explicit
+        in jax.sharding.get_abstract_mesh().axis_types
+    )
+    out = x + y + jnp.zeros(x.shape, x.dtype)
+    return out, (out if return_residuals else None)
+
+  def _fusible_fwd(self, x_f, y, *, out_fusions=None, config):
+    assert config == _HEURISTICS_CONFIG
+    abstract_device = jax.sharding.get_abstract_mesh().abstract_device
+    assert abstract_device is not None
+    assert abstract_device.device_kind == "TPU7x"
+    assert isinstance(abstract_device.num_cores, int)
+    out = x_f() + y
+    return out if out_fusions is None else out_fusions(out)
+
+  def _get_heuristics_config(self, ba: op_lib.BoundArguments):
+    del ba
+    return _HEURISTICS_CONFIG
+
+  def supported_on(self, device: jax.Device) -> bool:
+    return device.platform == "tpu" and device.device_kind == "TPU7x"
+
+
+class _GpuSm100Op(_FakeOp):
+
+  def supported_on(self, device: jax.Device) -> bool:
+    return (
+        device.platform == "gpu"
+        and getattr(device, "compute_capability", None) == "10.0"
+    )
+
+
+class _CpuMeshOnlyOp(_FakeOp):
+
+  def supported_on(self, device: jax.Device) -> bool:
+    return device.platform == "cpu"
+
+
 class NonFusibleOp(op_lib.Op[Any, jax.Array, None, _FakeOpConfig, Any]):
   config_cls: ClassVar[type[_FakeOpConfig]] = _FakeOpConfig
 
@@ -195,6 +298,126 @@ class OpTest(parameterized.TestCase):
     y = jnp.ones((1, 2))
     out = _DeviceRestrictedOp().replace(bypass_device_check=True)(x, y)
     self.assertTrue(jnp.array_equal(out, x + y))
+
+  def test_bypass_device_check_propagates_to_nested_fwd_and_vjp(self):
+    x = jnp.zeros((1, 2))
+    y = jnp.ones((1, 2))
+    inner_vjp_op = _DeviceRestrictedOp()
+
+    def vjp(residuals, out, dout, x, y):
+      del residuals, out, x, y
+      self.assertFalse(config_lib.cross_compile.value)
+      self.assertTrue(op_lib.is_bypass_device_check_enabled())
+      g = inner_vjp_op(dout, jnp.zeros_like(dout))
+      return g, g
+
+    self.assertFalse(op_lib.is_bypass_device_check_enabled())
+    # Negative check: without bypass_device_check, differentiating fails.
+    with self.assertRaises(NotImplementedError):
+      jax.grad(
+          lambda a, b: jnp.sum(_DeviceRestrictedVjpOp(vjp=vjp)(a, b)),
+          argnums=(0, 1),
+      )(x, y)
+
+    op_custom = _DeviceRestrictedVjpOp(vjp=vjp).replace(
+        bypass_device_check=True
+    )
+    gx, gy = jax.grad(lambda a, b: jnp.sum(op_custom(a, b)), argnums=(0, 1))(
+        x, y
+    )
+    self.assertTrue(jnp.array_equal(gx, jnp.ones_like(x)))
+    self.assertTrue(jnp.array_equal(gy, jnp.ones_like(y)))
+    self.assertFalse(op_lib.is_bypass_device_check_enabled())
+
+    # Also verify automatic differentiation (vjp=None) propagates bypass to
+    # nested ops in both forward and backward.
+    op_auto = _DeviceRestrictedVjpOp().replace(bypass_device_check=True)
+    gx_auto, gy_auto = jax.grad(
+        lambda a, b: jnp.sum(op_auto(a, b)), argnums=(0, 1)
+    )(x, y)
+    self.assertTrue(jnp.array_equal(gx_auto, jnp.ones_like(x)))
+    self.assertTrue(jnp.array_equal(gy_auto, jnp.ones_like(y)))
+    self.assertFalse(config_lib.cross_compile.value)
+    self.assertFalse(op_lib.is_bypass_device_check_enabled())
+
+    # Verify context resets cleanly and does not leak to subsequent calls or
+    # across exceptions.
+    with self.assertRaises(NotImplementedError):
+      _DeviceRestrictedOp()(x, y)
+    enabled_inside = False
+    with self.assertRaises(RuntimeError):
+      with op_lib.bypass_device_check_context():
+        enabled_inside = op_lib.is_bypass_device_check_enabled()
+        raise RuntimeError("boom")
+    self.assertTrue(enabled_inside)
+    self.assertFalse(op_lib.is_bypass_device_check_enabled())
+
+  def test_bypass_device_check_transitive_nested_and_deferred_vjp(self):
+    x = jnp.zeros((1, 2))
+    y = jnp.ones((1, 2))
+    leaf_op = _DeviceRestrictedOp()
+
+    def inner_vjp(residuals, out, dout, x, y):
+      del residuals, out, x, y
+      g = leaf_op(dout, jnp.zeros_like(dout))
+      return g, g
+
+    inner_op = _DeviceRestrictedVjpOp(vjp=inner_vjp)
+
+    class _OuterNoCaptureOp(_DeviceRestrictedOp):
+      supports_batched_args_capture = False
+
+      def _fwd(
+          self,
+          x: jax.Array,
+          y: jax.Array,
+          *,
+          return_residuals: bool,
+          config: _FakeOpConfig,
+      ) -> tuple[jax.Array, None]:
+        del return_residuals, config
+        return inner_op(x, y), None
+
+    # Transitive: outer has bypass=True & no custom_vjp; inner has bypass=False
+    # & a custom vjp calling a device-restricted leaf op.
+    outer_op = _OuterNoCaptureOp().replace(bypass_device_check=True)
+    gx, gy = jax.grad(lambda a, b: jnp.sum(outer_op(a, b)), argnums=(0, 1))(
+        x, y
+    )
+    self.assertTrue(jnp.array_equal(gx, jnp.ones_like(x)))
+    self.assertTrue(jnp.array_equal(gy, jnp.ones_like(y)))
+
+    # Deferred jax.vjp: vjp_fn runs AFTER bypass_device_check_context exits.
+    with op_lib.bypass_device_check_context():
+      out, vjp_fn = jax.vjp(inner_op, x, y)
+    self.assertFalse(op_lib.is_bypass_device_check_enabled())
+    dgx, dgy = vjp_fn(jnp.ones_like(out))
+    self.assertTrue(jnp.array_equal(dgx, jnp.ones_like(x)))
+    self.assertTrue(jnp.array_equal(dgy, jnp.ones_like(y)))
+    self.assertFalse(op_lib.is_bypass_device_check_enabled())
+
+  def test_bypass_device_check_propagates_inside_op_fusion(self):
+    x = jnp.array([[1.0, 2.0]])
+    y = jnp.array([[3.0, 4.0]])
+
+    class _DeviceRestrictedFusibleOp(_DeviceRestrictedOp):
+
+      def _fusible_fwd(self, x_f, y_f, *, out_fusions=None, config):
+        del config
+        assert op_lib.is_bypass_device_check_enabled()
+        out = _DeviceRestrictedOp()(x_f(), y_f())
+        return out if out_fusions is None else out_fusions(out)
+
+    fused_op = _DeviceRestrictedFusibleOp().replace(bypass_device_check=True)
+
+    @fuser_adapter.fuse
+    def fused_fn(a, b):
+      return fused_op(a * 2.0, b) - 1.0
+
+    expected = (x * 2.0 + y) - 1.0
+    self.assertTrue(jnp.array_equal(fused_fn(x, y), expected))
+    self.assertTrue(jnp.array_equal(jax.jit(fused_fn)(x, y), expected))
+    self.assertFalse(op_lib.is_bypass_device_check_enabled())
 
   def test_cross_compile_config_bypasses_device_restriction(self):
     x = jnp.zeros((1, 2))
@@ -669,6 +892,43 @@ class BoundArgumentsTest(parameterized.TestCase):
 
       jax.jit(traced_fn)(x, y)
 
+  def test_use_abstract_mesh_overrides_outer_set_mesh_outside_jit(self):
+    op = _FakeOp()
+    tpu_data = op_lib.AutotuningData({})
+    x_sds = jax.ShapeDtypeStruct((2, 4), jnp.float32)
+    ba = op.bind(x_sds, x_sds)
+    target_device = "TPU7x"
+    cache = op.get_autotuning_cache(target_device)
+    cache[ba.autotuning_cache_key] = tpu_data
+    try:
+      cpu_dev = jax.devices("cpu")[0]
+      cpu_mesh = jax.sharding.Mesh(np.array([cpu_dev]), ("x",))
+      empty_dev_mesh = jax.sharding.AbstractMesh(
+          (1,), ("x",), axis_types=(jax.sharding.AxisType.Auto,)
+      )
+      tpu_abs_mesh = jax.sharding.AbstractMesh(
+          (1,),
+          ("x",),
+          axis_types=(jax.sharding.AxisType.Auto,),
+          abstract_device=jax.sharding.AbstractDevice(target_device, 1, "tpu"),
+      )
+      with jax.set_mesh(cpu_mesh):
+        self.assertEqual(
+            op_lib.infer_device_kind(op.bind(x_sds, x_sds)),
+            cpu_dev.device_kind,
+        )
+        with jax.sharding.use_abstract_mesh(empty_dev_mesh):
+          self.assertEqual(
+              op_lib.infer_device_kind(op.bind(x_sds, x_sds)),
+              cpu_dev.device_kind,
+          )
+        with jax.sharding.use_abstract_mesh(tpu_abs_mesh):
+          ba_ctx = op.bind(x_sds, x_sds)
+          self.assertEqual(op_lib.infer_device_kind(ba_ctx), target_device)
+          self.assertIs(ba_ctx.cached_autotuning_data, tpu_data)
+    finally:
+      cache.pop(ba.autotuning_cache_key, None)
+
   def test_heuristics_config(self):
     ba = _FakeOp().bind(jnp.zeros((1, 2)), jnp.ones((1, 2)))
     self.assertIs(ba.heuristics_config, _HEURISTICS_CONFIG)
@@ -801,6 +1061,561 @@ class BoundArgumentsTest(parameterized.TestCase):
     with config_lib.ignore_autotuning_cache(False):
       self.assertIsNotNone(ba.cached_autotuning_data)
 
+  @parameterized.parameters(False, True)
+  def test_virtual_tpu_abstract_device_lowering(self, custom_vjp_op):
+    op = _TpuGen5Op(vjp=_TpuGen5Vjp() if custom_vjp_op else None)
+    cpu_device = jax.devices("cpu")[0]
+    tpu_v7 = jax.sharding.AbstractDevice(
+        device_kind="TPU7x", num_cores=1, platform="tpu"
+    )
+    abstract_mesh = jax.sharding.AbstractMesh(
+        (2,),
+        ("x",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=tpu_v7,
+    )
+    sharding = jax.sharding.NamedSharding(
+        abstract_mesh, jax.sharding.PartitionSpec("x", None)
+    )
+    x_sds = jax.ShapeDtypeStruct((4, 4), jnp.float32, sharding=sharding)
+    y_sds = jax.ShapeDtypeStruct((4, 4), jnp.float32, sharding=sharding)
+
+    loss_fn = lambda x, y: jnp.sum(op(x, y))
+
+    with mock.patch.object(
+        backend, "get_default_device", return_value=cpu_device
+    ):
+      # Lowering via sharded ShapeDtypeStruct without an active mesh context.
+      lowered = (
+          jax.jit(jax.value_and_grad(loss_fn))
+          .trace(x_sds, y_sds)
+          .lower(lowering_platforms=("tpu",))
+      )
+      self.assertIn("add", lowered.as_text())
+
+      # Fused `@op_fusion.fuse` lowering without an active mesh context.
+      @op_fusion.fuse
+      def fused_fn(x, y):
+        return op(x * 2.0, y) - 1.0
+
+      lowered_fused = (
+          jax.jit(fused_fn)
+          .trace(x_sds, y_sds)
+          .lower(lowering_platforms=("tpu",))
+      )
+      self.assertIn("subtract", lowered_fused.as_text())
+
+      # Lowering via active `use_abstract_mesh` with unsharded ShapeDtypeStruct,
+      # including when `num_cores=None` on `AbstractDevice`.
+      unsharded = jax.ShapeDtypeStruct((4, 4), jnp.float32)
+      tpu_v7_none_cores = jax.sharding.AbstractDevice(
+          device_kind="TPU7x", num_cores=None, platform="tpu"
+      )
+      mesh_none_cores = jax.sharding.AbstractMesh(
+          (2,),
+          ("x",),
+          axis_types=(jax.sharding.AxisType.Auto,),
+          abstract_device=tpu_v7_none_cores,
+      )
+      for mesh_ctx in (abstract_mesh, mesh_none_cores):
+        with jax.sharding.use_abstract_mesh(mesh_ctx):
+          lowered_ctx = (
+              jax.jit(jax.value_and_grad(loss_fn))
+              .trace(unsharded, unsharded)
+              .lower(lowering_platforms=("tpu",))
+          )
+          self.assertIn("add", lowered_ctx.as_text())
+          lowered_fused_ctx = (
+              jax.jit(fused_fn)
+              .trace(unsharded, unsharded)
+              .lower(lowering_platforms=("tpu",))
+          )
+          self.assertIn("subtract", lowered_fused_ctx.as_text())
+
+      # Closed-over host-CPU constants must not shadow virtual/abstract TPU
+      # meshes.
+      with jax.default_device(cpu_device):
+        host_const = jnp.ones((4, 4), jnp.float32)
+      self.assertEqual(host_const.devices(), {cpu_device})
+
+      def mixed_fn(x):
+        return op(x, host_const)
+
+      lowered_sharded_mixed = (
+          jax.jit(mixed_fn).trace(x_sds).lower(lowering_platforms=("tpu",))
+      )
+      self.assertIn("add", lowered_sharded_mixed.as_text())
+      with jax.sharding.use_abstract_mesh(abstract_mesh):
+        lowered_mixed = (
+            jax.jit(mixed_fn)
+            .trace(unsharded)
+            .lower(lowering_platforms=("tpu",))
+        )
+        self.assertIn("add", lowered_mixed.as_text())
+      # Outside jit with no abstract/traced args, concrete CPU constants still
+      # report CPU and fail closed.
+      with jax.sharding.use_abstract_mesh(abstract_mesh):
+        with self.assertRaisesRegex(NotImplementedError, "Not supported on"):
+          op(host_const, host_const)
+
+  def test_virtual_tpu_negative_controls(self):
+    op = _TpuGen5Op()
+    cpu_device = jax.devices("cpu")[0]
+    unsharded = jax.ShapeDtypeStruct((4, 4), jnp.float32)
+    tpu_v4 = jax.sharding.AbstractDevice(
+        device_kind="TPU v4", num_cores=2, platform="tpu"
+    )
+    mesh_v4 = jax.sharding.AbstractMesh(
+        (2,),
+        ("x",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=tpu_v4,
+    )
+    with mock.patch.object(
+        backend, "get_default_device", return_value=cpu_device
+    ):
+      with self.assertRaisesRegex(NotImplementedError, "Not supported on"):
+        jax.jit(op).lower(unsharded, unsharded)
+      with jax.sharding.use_abstract_mesh(mesh_v4):
+        with self.assertRaisesRegex(
+            NotImplementedError, "Not supported on TPU v4"
+        ):
+          jax.jit(op).trace(unsharded, unsharded)
+
+  @parameterized.parameters(None, 1)
+  def test_explicit_sharding_abstract_mesh_preserves_mesh(self, num_cores):
+    cpu_device = jax.devices("cpu")[0]
+    tpu_v7 = jax.sharding.AbstractDevice(
+        device_kind="TPU7x", num_cores=num_cores, platform="tpu"
+    )
+    # Default axis_types is AxisType.Explicit.
+    explicit_mesh = jax.sharding.AbstractMesh(
+        (2,), ("x",), abstract_device=tpu_v7
+    )
+    sharding = jax.sharding.NamedSharding(
+        explicit_mesh, jax.sharding.PartitionSpec("x", None)
+    )
+    x_sds = jax.ShapeDtypeStruct((4, 4), jnp.float32, sharding=sharding)
+    y_sds = jax.ShapeDtypeStruct((4, 4), jnp.float32, sharding=sharding)
+    op = _TpuGen5Op(vjp=_TpuGen5Vjp())
+
+    def loss_fn(x, y):
+      out = op(x, y)
+      self.assertIs(jax.sharding.get_abstract_mesh(), explicit_mesh)
+      return jnp.sum(out)
+
+    with (
+        mock.patch.object(
+            backend, "get_default_device", return_value=cpu_device
+        ),
+        jax.sharding.use_abstract_mesh(explicit_mesh),
+    ):
+      lowered = (
+          jax.jit(jax.value_and_grad(loss_fn))
+          .trace(x_sds, y_sds)
+          .lower(lowering_platforms=("tpu",))
+      )
+      self.assertIn("add", lowered.as_text())
+
+  def test_explicit_sharding_supported_on_gets_concrete_device_context(self):
+    cpu_device = jax.devices("cpu")[0]
+    saw_supported_on = []
+
+    class _CapCheckOp(_TpuGen5Op):
+
+      def supported_on(self, device: jax.Device) -> bool:
+        abstract_device = jax.sharding.get_abstract_mesh().abstract_device
+        saw_supported_on.append(abstract_device)
+        return (
+            abstract_device is not None
+            and abstract_device.platform == "tpu"
+            and abstract_device.device_kind == "TPU7x"
+            and isinstance(abstract_device.num_cores, int)
+        )
+
+    tpu_v7_none_cores = jax.sharding.AbstractDevice(
+        device_kind="TPU7x", num_cores=None, platform="tpu"
+    )
+    explicit_v7_none_cores = jax.sharding.AbstractMesh(
+        (2,), ("x",), abstract_device=tpu_v7_none_cores
+    )
+    sharding = jax.sharding.NamedSharding(
+        explicit_v7_none_cores, jax.sharding.PartitionSpec("x", None)
+    )
+    x_sds = jax.ShapeDtypeStruct((4, 4), jnp.float32, sharding=sharding)
+    y_sds = jax.ShapeDtypeStruct((4, 4), jnp.float32, sharding=sharding)
+    op = _CapCheckOp(vjp=_TpuGen5Vjp())
+
+    def loss_fn(x, y):
+      out = op(x, y)
+      self.assertIs(jax.sharding.get_abstract_mesh(), explicit_v7_none_cores)
+      return jnp.sum(out)
+
+    with (
+        mock.patch.object(
+            backend, "get_default_device", return_value=cpu_device
+        ),
+        jax.sharding.use_abstract_mesh(explicit_v7_none_cores),
+    ):
+      lowered = (
+          jax.jit(jax.value_and_grad(loss_fn))
+          .trace(x_sds, y_sds)
+          .lower(lowering_platforms=("tpu",))
+      )
+      self.assertIn("add", lowered.as_text())
+    self.assertNotEmpty(saw_supported_on)
+    self.assertTrue(all(d.num_cores == 1 for d in saw_supported_on))
+
+    # Active Explicit mesh with abstract_device=None alongside virtual-TPU
+    # NamedSharding metadata still gives supported_on the TPU7x context while
+    # preserving explicit_none_mesh in _fwd.
+    @dataclasses.dataclass(frozen=True)
+    class _FakeVirtualTpu:
+      platform: str = "tpu"
+      device_kind: str = "TPU7x"
+      num_cores: int = 1
+
+    saw_none_fwd_meshes = []
+
+    class _NoneMeshCapCheckOp(_TpuGen5Op):
+
+      def _fwd(
+          self,
+          x: jax.Array,
+          y: jax.Array,
+          *,
+          return_residuals: bool,
+          config: _FakeOpConfig,
+      ):
+        del y, return_residuals, config
+        saw_none_fwd_meshes.append(jax.sharding.get_abstract_mesh())
+        return x, None
+
+      def supported_on(self, device: jax.Device) -> bool:
+        del device
+        abstract_device = jax.sharding.get_abstract_mesh().abstract_device
+        return (
+            abstract_device is not None
+            and abstract_device.platform == "tpu"
+            and abstract_device.device_kind == "TPU7x"
+            and abstract_device.num_cores == 1
+        )
+
+    explicit_none_mesh = jax.sharding.AbstractMesh((1,), ("x",))
+    tpu_mesh = jax.sharding.Mesh(np.array([_FakeVirtualTpu()]), ("x",))
+    tpu_sharding = jax.sharding.NamedSharding(
+        tpu_mesh, jax.sharding.PartitionSpec("x", None)
+    )
+    x_tpu_sds = jax.ShapeDtypeStruct((4, 4), jnp.float32, sharding=tpu_sharding)
+    none_op = _NoneMeshCapCheckOp()
+
+    def inner_explicit_none(x, y):
+      with jax.sharding.use_abstract_mesh(explicit_none_mesh):
+        return none_op(x, y)
+
+    with mock.patch.object(
+        backend, "get_default_device", return_value=cpu_device
+    ):
+      lowered_none = jax.jit(inner_explicit_none).trace(x_tpu_sds, x_tpu_sds)
+      self.assertIsNotNone(lowered_none)
+    self.assertEqual(saw_none_fwd_meshes, [explicit_none_mesh])
+
+  def test_mixed_concrete_sharding_and_traced_args(self):
+    @dataclasses.dataclass(frozen=True)
+    class _FakeVirtualTpuDevice:
+      platform: str = "tpu"
+      device_kind: str = "TPU7x"
+      num_cores: int = 1
+
+    @dataclasses.dataclass(frozen=True)
+    class _FakeGpuDevice:
+      platform: str = "gpu"
+      device_kind: str = "NVIDIA B200"
+      core_count: int = 148
+      compute_capability: str = "10.0"
+
+    cpu_device = jax.devices("cpu")[0]
+    tpu_dev = _FakeVirtualTpuDevice()
+    tpu_mesh = jax.sharding.Mesh(np.array([tpu_dev]), ("x",))
+    tpu_sharding = jax.sharding.NamedSharding(
+        tpu_mesh, jax.sharding.PartitionSpec("x", None)
+    )
+    tpu_abs_none = jax.sharding.AbstractDevice(
+        device_kind="TPU7x", num_cores=None, platform="tpu"
+    )
+    tpu_abs_mesh = jax.sharding.AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=tpu_abs_none,
+    )
+    tpu_abs_one = jax.sharding.AbstractDevice(
+        device_kind="TPU7x", num_cores=1, platform="tpu"
+    )
+    tpu_abs_one_mesh = jax.sharding.AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=tpu_abs_one,
+    )
+    x_sds = jax.ShapeDtypeStruct((4, 4), jnp.float32)
+
+    # Concrete NamedSharding + traced AbstractDevice(num_cores=None) resolves
+    # to the concrete virtual device without falling back to empty context.
+    with (
+        mock.patch.object(
+            backend, "get_default_device", return_value=cpu_device
+        ),
+        jax.sharding.use_abstract_mesh(tpu_abs_mesh),
+    ):
+
+      def check_mixed_tpu(x, y):
+        ba = op_lib.BoundArguments(
+            _FakeOp(), dict(x=x, y=y, sharding=tpu_sharding)
+        )
+        targets = op_lib._resolve_target_devices(ba)
+        self.assertEqual(targets, {tpu_dev})
+        self.assertEqual(
+            op_lib.infer_device_kind_from_args((x, tpu_sharding)), "TPU7x"
+        )
+        with device_context.abstract_device_context(targets):
+          active = jax.sharding.get_abstract_mesh().abstract_device
+          self.assertIsNotNone(active)
+          self.assertEqual(active.device_kind, "TPU7x")
+          self.assertEqual(active.num_cores, 1)
+        return x + y
+
+      jax.jit(check_mixed_tpu).trace(x_sds, x_sds)
+
+    # AbstractDevices with num_cores=None and num_cores=1 on the same chip
+    # collapse to num_cores=1 in abstract_device_context.
+    with (
+        mock.patch.object(
+            backend, "get_default_device", return_value=cpu_device
+        ),
+        device_context.abstract_device_context({tpu_abs_none, tpu_abs_one}),
+    ):
+      collapsed = jax.sharding.get_abstract_mesh().abstract_device
+      self.assertIsNotNone(collapsed)
+      self.assertEqual(collapsed.device_kind, "TPU7x")
+      self.assertEqual(collapsed.num_cores, 1)
+
+    sharding_one = jax.sharding.NamedSharding(
+        tpu_abs_one_mesh, jax.sharding.PartitionSpec("x", None)
+    )
+    sharding_none = jax.sharding.NamedSharding(
+        tpu_abs_mesh, jax.sharding.PartitionSpec("x", None)
+    )
+    with mock.patch.object(
+        backend, "get_default_device", return_value=cpu_device
+    ):
+
+      def check_collapsed_sharding(x, y):
+        ba = op_lib.BoundArguments(_FakeOp(), dict(x=x, y=y))
+        targets = op_lib._resolve_target_devices(ba)
+        self.assertEqual(set(targets), {tpu_abs_none, tpu_abs_one})
+        with device_context.abstract_device_context(targets):
+          active = jax.sharding.get_abstract_mesh().abstract_device
+          self.assertIsNotNone(active)
+          self.assertEqual(active.num_cores, 1)
+        return x + y
+
+      jax.jit(check_collapsed_sharding).trace(
+          jax.ShapeDtypeStruct((4, 4), jnp.float32, sharding=sharding_none),
+          jax.ShapeDtypeStruct((4, 4), jnp.float32, sharding=sharding_one),
+      )
+
+    # Concrete GPU NamedSharding takes precedence over traced AbstractDevice,
+    # keeping concrete `.compute_capability` intact without CPU fallback.
+    gpu_dev = _FakeGpuDevice()
+    gpu_mesh = jax.sharding.Mesh(np.array([gpu_dev]), ("x",))
+    gpu_sharding = jax.sharding.NamedSharding(
+        gpu_mesh, jax.sharding.PartitionSpec("x", None)
+    )
+    gpu_abs = jax.sharding.AbstractDevice(
+        device_kind="NVIDIA B200", num_cores=None, platform="gpu"
+    )
+    gpu_abs_mesh = jax.sharding.AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=gpu_abs,
+    )
+    gpu_abs_sharding = jax.sharding.NamedSharding(
+        gpu_abs_mesh, jax.sharding.PartitionSpec("x", None)
+    )
+    sm100_op = _GpuSm100Op()
+    with mock.patch.object(
+        backend, "get_default_device", return_value=cpu_device
+    ):
+
+      def check_mixed_gpu(x, y):
+        ba = op_lib.BoundArguments(
+            sm100_op, dict(x=x, y=y, sharding=gpu_sharding)
+        )
+        targets = op_lib._resolve_target_devices(ba)
+        self.assertEqual(targets, {gpu_dev})
+        self.assertTrue(
+            all(
+                not isinstance(d, jax.sharding.AbstractDevice)
+                and sm100_op.supported_on(d)
+                for d in targets
+            )
+        )
+        return x + y
+
+      jax.jit(check_mixed_gpu).trace(
+          jax.ShapeDtypeStruct((4, 4), jnp.float32, sharding=gpu_abs_sharding),
+          x_sds,
+      )
+
+  def test_nested_mesh_context_precedence(self):
+    unsharded = jax.ShapeDtypeStruct((4, 4), jnp.float32)
+    fake_gpu = mock.Mock(
+        spec=jax.Device,
+        platform="gpu",
+        device_kind="NVIDIA H100",
+        num_cores=None,
+    )
+    cpu_mesh = jax.sharding.Mesh(np.array(jax.devices("cpu")[:1]), ("x",))
+    cpu_op = _CpuMeshOnlyOp()
+    with mock.patch.object(
+        backend, "get_default_device", return_value=fake_gpu
+    ):
+      with self.assertRaisesRegex(
+          NotImplementedError, "Not supported on NVIDIA H100"
+      ):
+        jax.jit(cpu_op).lower(unsharded, unsharded)
+      with jax.set_mesh(cpu_mesh):
+        lowered_mesh = jax.jit(cpu_op).lower(unsharded, unsharded)
+        traced_ba = _FakeOp().bind(unsharded, unsharded)
+        self.assertEmpty(op_lib.infer_devices(traced_ba))
+      self.assertIn("add", lowered_mesh.as_text())
+
+    # Nested `jax.set_mesh` / `use_abstract_mesh` inside and outside `jax.jit`:
+    # the inner mesh takes precedence.
+    tpu_abs = jax.sharding.AbstractDevice(
+        device_kind="TPU7x", num_cores=1, platform="tpu"
+    )
+    tpu_abs_mesh = jax.sharding.AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=tpu_abs,
+    )
+    cpu_abs = jax.sharding.AbstractDevice(
+        device_kind="cpu", num_cores=None, platform="cpu"
+    )
+    cpu_abs_mesh = jax.sharding.AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=cpu_abs,
+    )
+    tpu_op = _TpuGen5Op()
+
+    @dataclasses.dataclass(frozen=True)
+    class _FakeVirtualTpu:
+      platform: str = "tpu"
+      device_kind: str = "TPU7x"
+      num_cores: int = 1
+
+    tpu_mesh = jax.sharding.Mesh(np.array([_FakeVirtualTpu()]), ("x",))
+
+    with jax.set_mesh(cpu_mesh):
+      with jax.set_mesh(tpu_mesh):
+        jax.jit(tpu_op).trace(unsharded, unsharded)
+        with self.assertRaisesRegex(
+            NotImplementedError, "Not supported on TPU7x"
+        ):
+          jax.jit(cpu_op).trace(unsharded, unsharded)
+      with jax.sharding.use_abstract_mesh(tpu_abs_mesh):
+        lowered_abs_tpu = (
+            jax.jit(tpu_op)
+            .trace(unsharded, unsharded)
+            .lower(lowering_platforms=("tpu",))
+        )
+        self.assertIn("add", lowered_abs_tpu.as_text())
+        with self.assertRaisesRegex(
+            NotImplementedError, "Not supported on TPU7x"
+        ):
+          jax.jit(cpu_op).trace(unsharded, unsharded)
+
+    with jax.set_mesh(tpu_mesh):
+      with jax.set_mesh(cpu_mesh):
+        lowered_set_cpu = jax.jit(cpu_op).lower(unsharded, unsharded)
+        self.assertIn("add", lowered_set_cpu.as_text())
+        with self.assertRaisesRegex(NotImplementedError, "Not supported on"):
+          jax.jit(tpu_op).trace(unsharded, unsharded)
+
+      def inner_abs_cpu(x, y):
+        with jax.sharding.use_abstract_mesh(cpu_abs_mesh):
+          return cpu_op(x, y)
+
+      jax.jit(inner_abs_cpu).trace(unsharded, unsharded)
+
+      def inner_abs_tpu_check(x, y):
+        with jax.sharding.use_abstract_mesh(cpu_abs_mesh):
+          return tpu_op(x, y)
+
+      with self.assertRaisesRegex(NotImplementedError, "Not supported on cpu"):
+        jax.jit(inner_abs_tpu_check).trace(unsharded, unsharded)
+
+    with jax.sharding.use_abstract_mesh(cpu_abs_mesh):
+      with jax.sharding.use_abstract_mesh(tpu_abs_mesh):
+        lowered_nested_tpu = (
+            jax.jit(tpu_op)
+            .trace(unsharded, unsharded)
+            .lower(lowering_platforms=("tpu",))
+        )
+        self.assertIn("add", lowered_nested_tpu.as_text())
+        with self.assertRaisesRegex(
+            NotImplementedError, "Not supported on TPU7x"
+        ):
+          jax.jit(cpu_op).trace(unsharded, unsharded)
+
+    with jax.sharding.use_abstract_mesh(tpu_abs_mesh):
+      with jax.sharding.use_abstract_mesh(cpu_abs_mesh):
+        lowered_nested_cpu = jax.jit(cpu_op).lower(unsharded, unsharded)
+        self.assertIn("add", lowered_nested_cpu.as_text())
+        with self.assertRaisesRegex(
+            NotImplementedError, "Not supported on cpu"
+        ):
+          jax.jit(tpu_op).trace(unsharded, unsharded)
+
+  def test_abstract_device_inherits_default_gpu_attributes(self):
+    @dataclasses.dataclass(frozen=True)
+    class _FakeGpuDevice:
+      """Fake GPU device exposing `.core_count` like real JAX GPU devices."""
+
+      platform: str = "gpu"
+      device_kind: str = "NVIDIA B200"
+      core_count: int = 148
+      compute_capability: str = "10.0"
+
+    unsharded = jax.ShapeDtypeStruct((4, 4), jnp.float32)
+    b200_dev = _FakeGpuDevice()
+    b200_abs = jax.sharding.AbstractDevice(
+        device_kind="NVIDIA B200", num_cores=148, platform="gpu"
+    )
+    b200_mesh = jax.sharding.AbstractMesh(
+        (2,),
+        ("x",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=b200_abs,
+    )
+    sm100_op = _GpuSm100Op()
+    with mock.patch.object(
+        backend, "get_default_device", return_value=b200_dev
+    ):
+      with jax.sharding.use_abstract_mesh(b200_mesh):
+        lowered_gpu = (
+            jax.jit(sm100_op)
+            .trace(unsharded, unsharded)
+            .lower(lowering_platforms=("cpu",))
+        )
+      self.assertIn("add", lowered_gpu.as_text())
+
   def test_vjp_arg_spec_preserves_batched_shape_dtype(self):
     vjp_op = attn_base.DotProductAttentionVjp()
     attn_op = attn_base.DotProductAttention(vjp=vjp_op)
@@ -871,6 +1686,99 @@ class BoundArgumentsTest(parameterized.TestCase):
         ba for ba in bound_args if isinstance(ba.op, type(op_named))
     ]
     self.assertIsNone(deserialized_ba.op.residual_checkpoint_name)
+
+  def test_mesh_abstractify_matches_abstract_mesh_cache_key(self):
+    class _MeshOp(op_lib.Op[Any, jax.Array, None, _FakeOpConfig, Any]):
+      config_cls: ClassVar[type[_FakeOpConfig]] = _FakeOpConfig
+
+      def _fwd(
+          self,
+          x: jax.Array,
+          *,
+          mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh,
+          return_residuals: bool = False,
+          config: _FakeOpConfig,
+      ) -> tuple[jax.Array, None]:
+        del mesh, return_residuals, config
+        return x, None
+
+      def _get_heuristics_config(self, ba: op_lib.BoundArguments):
+        del ba
+        return _HEURISTICS_CONFIG
+
+    mesh = jax.sharding.Mesh(jax.devices()[:1], ("d",))
+    bare_abstract_mesh = jax.sharding.AbstractMesh(
+        (1,), ("d",), axis_types=(jax.sharding.AxisType.Auto,)
+    )
+    tagged_abstract_mesh = mesh.abstract_mesh
+    sharding = jax.sharding.NamedSharding(
+        bare_abstract_mesh, jax.sharding.PartitionSpec("d")
+    )
+    x_abs = jax.ShapeDtypeStruct((4, 8), jnp.float32, sharding=sharding)
+    x_val = jnp.zeros((4, 8), jnp.float32)
+
+    op = _MeshOp()
+    ba_abs = op.bind(x=x_abs, mesh=bare_abstract_mesh)
+    ba_tagged = op.bind(x=x_abs, mesh=tagged_abstract_mesh)
+    ba_concrete = op.bind(x=x_val, mesh=mesh)
+    self.assertEqual(
+        ba_abs.autotuning_cache_key, ba_tagged.autotuning_cache_key
+    )
+    self.assertEqual(
+        ba_abs.autotuning_cache_key, ba_concrete.autotuning_cache_key
+    )
+    self.assertEqual(ba_tagged.autotuning_cache_key["mesh"], bare_abstract_mesh)
+    self.assertEqual(
+        ba_concrete.autotuning_cache_key["mesh"], bare_abstract_mesh
+    )
+    self.assertIsNone(ba_abs.autotuning_cache_key["x"].sharding)
+
+    benchmark_data = benchmarking.BenchmarkData(
+        compile_time_ms=1.0,
+        lower_time_ms=0.5,
+        evaluation_times_ms=(0.1,),
+        metadata={},
+    )
+    result = autotuning_api.AutotuningResult(
+        device_kind="test_device",
+        data=(
+            (
+                ba_abs,
+                autotuner.AutotuningData({_AUTOTUNE_CONFIG: benchmark_data}),
+            ),
+        ),
+    )
+    loaded_cache = cache_lib._get_cache_adapter(op).validate_json(
+        result.dump_cache_str()
+    )
+    self.assertIn(ba_concrete.autotuning_cache_key, loaded_cache)
+    self.assertEqual(
+        loaded_cache[ba_concrete.autotuning_cache_key].fastest_config,
+        _AUTOTUNE_CONFIG,
+    )
+
+    self.assertEqual(
+        op_lib.infer_devices(op.bind(x=x_abs, mesh=mesh)),
+        set(mesh.devices.flat),
+    )
+    mock_abstract_mesh = jax.sharding.AbstractMesh(
+        (1,),
+        ("d",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=jax.sharding.AbstractDevice("mock_tpu", 1, "tpu"),
+    )
+    self.assertEqual(
+        op_lib.infer_device_kind(op.bind(x=x_abs, mesh=mock_abstract_mesh)),
+        "mock_tpu",
+    )
+
+    x_batched = batching.BatchedShapeDtype(
+        (4, 8), jnp.float32, vmap_axes=((0, 2),)
+    )
+    abstract_batched = op_lib._abstractify(x_batched)
+    self.assertIsInstance(abstract_batched, batching.BatchedShapeDtype)
+    self.assertEqual(abstract_batched, x_batched)
+    self.assertEqual(abstract_batched.vmap_axes, ((0, 2),))
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
 from tokamax._src.ops.batched_rpa import api
+from tokamax._src.ops.batched_rpa import arg_specs
 from tokamax._src.ops.batched_rpa import base
 from tokamax._src.ops.batched_rpa import reference
 from tokamax._src.ops.batched_rpa.kernel import configs
@@ -707,6 +708,104 @@ class BatchedRpaBaseTest(parameterized.TestCase):
         )
     )
     self.assertTrue(jnp.all(jnp.isfinite(out_skip)))
+
+  def test_quantize_p_fp8_preserves_small_weights_with_sink(self):
+    # Sink logit +7.0 puts token probs at exp(-7) = 9.1e-4, below unscaled E4M3
+    # min subnormal (1.95e-3) but normal under 256x scaling.
+    common = dict(
+        queries=jnp.zeros((4, 4, 64), dtype=jnp.bfloat16),
+        keys=jnp.zeros((4, 2, 64), dtype=jnp.float8_e4m3fn),
+        values=jnp.ones((4, 2, 64), dtype=jnp.float8_e4m3fn),
+        kv_cache=jnp.zeros((8, 8, 2, 2, 128), dtype=jnp.float8_e4m3fn),
+        kv_lens=jnp.array([2, 2], dtype=jnp.int32),
+        page_indices=jnp.array([0, 1, 2, 3], dtype=jnp.int32),
+        cu_q_lens=jnp.array([0, 2, 4], dtype=jnp.int32),
+        distribution=jnp.array([0, 0, 2], dtype=jnp.int32),
+        attention_sink=jnp.full((4,), 7.0, dtype=jnp.float32),
+        out_dtype=jnp.float32,
+    )
+    out_unquant, _ = reference.batched_ragged_paged_attention_reference(
+        **common, quantize_p=False
+    )
+    out_quant, _ = reference.batched_ragged_paged_attention_reference(
+        **common, quantize_p=True
+    )
+    self.assertTrue(jnp.all(out_quant > 0.0))
+    self.assertTrue(jnp.allclose(out_quant, out_unquant, rtol=0.1, atol=1e-4))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="non_floating",
+          dtype_q=jnp.bfloat16,
+          dtype_out=jnp.bfloat16,
+          dtype_softmax_acc=jnp.int32,
+          error_regex="floating-point",
+      ),
+      dict(
+          testcase_name="narrower_than_q",
+          dtype_q=jnp.float32,
+          dtype_out=jnp.bfloat16,
+          dtype_softmax_acc=jnp.bfloat16,
+          error_regex="at least as wide",
+      ),
+      dict(
+          testcase_name="narrower_than_out",
+          dtype_q=jnp.bfloat16,
+          dtype_out=jnp.float32,
+          dtype_softmax_acc=jnp.bfloat16,
+          error_regex="at least as wide",
+      ),
+      dict(
+          testcase_name="fp16_with_bf16_out",
+          dtype_q=jnp.bfloat16,
+          dtype_out=jnp.bfloat16,
+          dtype_softmax_acc=jnp.float16,
+          error_regex="represent all values",
+      ),
+  )
+  def test_layout_config_rejects_invalid_softmax_acc_dtype(
+      self, dtype_q, dtype_out, dtype_softmax_acc, error_regex
+  ):
+    with self.assertRaisesRegex(ValueError, error_regex):
+      configs.LayoutConfig(
+          num_q_heads=4,
+          num_kv_heads=1,
+          head_dim=64,
+          page_size=16,
+          dtype_q=jnp.dtype(dtype_q),
+          dtype_kv=jnp.dtype(jnp.bfloat16),
+          dtype_out=jnp.dtype(dtype_out),
+          _dtype_softmax_acc=jnp.dtype(dtype_softmax_acc),
+      )
+
+  def test_autotuning_cache_key_canonicalizes_sm_scale(self):
+    rpa_op = base.BatchedRpa()
+    dummy_q = jnp.zeros((4, 4, 64), dtype=jnp.bfloat16)
+    dummy_kv = jnp.zeros((4, 2, 64), dtype=jnp.bfloat16)
+    dummy_cache = jnp.zeros((8, 8, 2, 2, 128), dtype=jnp.bfloat16)
+    args = (
+        dummy_q,
+        dummy_kv,
+        dummy_kv,
+        dummy_cache,
+        jnp.array([4], dtype=jnp.int32),
+        jnp.array([0], dtype=jnp.int32),
+        jnp.array([0, 4], dtype=jnp.int32),
+        jnp.array([0, 1, 1], dtype=jnp.int32),
+    )
+    ba1 = rpa_op.bind(*args, sm_scale=0.5)
+    ba2 = rpa_op.bind(*args, sm_scale=base.SM_SCALE)
+    key1 = ba1.autotuning_cache_key
+    key2 = ba2.autotuning_cache_key
+    self.assertEqual(key1, key2)
+    self.assertEqual(key1["sm_scale"], base.SM_SCALE)
+    self.assertEqual(ba1.arguments["sm_scale"], 0.5)
+
+  @parameterized.named_parameters(
+      (spec.full_name, spec) for spec in arg_specs.ARG_SPECS
+  )
+  def test_arg_specs_bind_cache_key_sm_scale(self, spec):
+    self.assertEqual(spec.args["sm_scale"], base.SM_SCALE)
 
 
 if __name__ == "__main__":

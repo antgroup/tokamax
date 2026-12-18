@@ -156,7 +156,9 @@ def _get_scratch_types(
   if config.persistent:
     qkvo_scratch = ((q_scratch, k_scratch, v_scratch), o_scratch)
   else:
-    qkvo_scratch = plgpu.RefUnion((q_scratch, k_scratch, v_scratch), o_scratch)
+    qkvo_scratch = mgpu_lib.RefUnion(
+        (q_scratch, k_scratch, v_scratch), o_scratch
+    )
 
   scratch = dict(
       qkvo_smems=qkvo_scratch,
@@ -929,6 +931,10 @@ def flash_attention_kernel(
               o_smem[si] = acc
               plgpu.commit_smem()
               plgpu.copy_smem_to_gmem(o_smem.at[si], o_gmem_.at[:, ds])
+            mgpu_lib.tcgen05_wait_ld()
+            mgpu_lib.tcgen05_fence_before_thread_sync()
+            if collective:  # Not all threads arrive on the barrier.
+              mgpu_lib.warpgroup_barrier()
 
           def write_zeros():
             if return_residuals:

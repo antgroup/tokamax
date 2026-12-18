@@ -21,11 +21,12 @@ CPU against a fixed TPU generation.
 import dataclasses
 import functools
 import math
-from typing import Any
+from typing import Any, cast
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax.experimental import hijax
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src import block_scaled
@@ -35,8 +36,10 @@ from tokamax._src.ops.experimental.routing_moe.common import out_format as out_f
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import config as gmm_config
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
+from tokamax._src.ops.experimental.routing_moe.gmm import metadata
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.gmm import spec as gmm_spec_lib
+from tokamax._src.ops.experimental.routing_moe.gmm.memory import sram_io
 
 
 def _tpu_info() -> extended_tpu_info.ExtendedTpuInfo:
@@ -44,7 +47,11 @@ def _tpu_info() -> extended_tpu_info.ExtendedTpuInfo:
 
 
 def _make_x_spec(
-    rows: int, cols: int, *, prequantized: bool
+    rows: int,
+    cols: int,
+    *,
+    prequantized: bool,
+    x_dtype: jax.typing.DTypeLike = jnp.bfloat16,
 ) -> spec.ActivationSpec:
   if prequantized:
     return spec.ActivationSpec(
@@ -56,8 +63,27 @@ def _make_x_spec(
         ),
     )
   return spec.ActivationSpec(
-      row_size=rows, col_size=cols, dtype=jnp.dtype(jnp.bfloat16), quant=None
+      row_size=rows, col_size=cols, dtype=jnp.dtype(x_dtype), quant=None
   )
+
+
+def _make_routing_specs(
+    routed_rows: int,
+    *,
+    with_gather: bool,
+    with_scatter: bool,
+    remote_scatter: bool,
+) -> tuple[spec.RoutingSpec | None, spec.RoutingSpec | None]:
+  """Builds the gather and scatter routing specs of `_make_spec`."""
+  gather = scatter = None
+  if with_gather:
+    gather = spec.RoutingSpec(num_indices=routed_rows, remote_axis=None)
+  if with_scatter:
+    scatter = spec.RoutingSpec(
+        num_indices=routed_rows,
+        remote_axis=("ep",) if remote_scatter else None,
+    )
+  return gather, scatter
 
 
 def _make_spec(
@@ -71,6 +97,7 @@ def _make_spec(
     num_experts: int = 512,
     ep_size: int = 4,
     top_k: int = 10,
+    x_dtype: jax.typing.DTypeLike = jnp.bfloat16,
     w_dtype: jnp.dtype | None = None,
     row_group: bool = True,
     with_scatter: bool = True,
@@ -83,6 +110,7 @@ def _make_spec(
     fused_gate_up: bool | None = None,
     prequantized_x: bool = False,
     size_out_m_override: int | None = None,
+    e4m3_scale: bool = False,
 ) -> gmm_spec_lib.RoutingGmmSpec:
   """Builds a RoutingGmmSpec, by default for a 512-expert, top-10 MoE layer."""
   if with_down:
@@ -96,6 +124,7 @@ def _make_spec(
       num_tokens if with_gather else routed_rows,
       size_k,
       prequantized=prequantized_x,
+      x_dtype=x_dtype,
   )
   w_dtype = (
       w_dtype
@@ -108,7 +137,12 @@ def _make_spec(
   ) -> spec.WeightSpec:
     quant = None
     if quantized:
-      quant = spec.SubchannelQuantSpec(
+      quant_cls = (
+          spec.E4m3SubchannelQuantSpec
+          if e4m3_scale
+          else spec.SubchannelQuantSpec
+      )
+      quant = quant_cls(
           block_size=w_q_block_size or in_size // num_w_q_blocks,
           is_replicated_scale=False,
       )
@@ -128,13 +162,12 @@ def _make_spec(
   w2 = weight_spec(size_n // 2, size_k) if with_down else None
   gather = scatter = None
   if routed:
-    if with_gather:
-      gather = spec.RoutingSpec(num_indices=routed_rows, remote_axis=None)
-    if with_scatter:
-      scatter = spec.RoutingSpec(
-          num_indices=routed_rows,
-          remote_axis="ep" if remote_scatter else None,
-      )
+    gather, scatter = _make_routing_specs(
+        routed_rows,
+        with_gather=with_gather,
+        with_scatter=with_scatter,
+        remote_scatter=remote_scatter,
+    )
   return gmm_spec_lib.RoutingGmmSpec(
       x=x,
       w=w,
@@ -592,16 +625,83 @@ class FusedK2SlicingTest(parameterized.TestCase):
 class MatmulDtypeTest(parameterized.TestCase):
   """Checks the matmul dtype the planner picks."""
 
-  def test_fp8_weights_without_supported_fp8_activation_raises(self):
-    # TPU v6e has no matmul for float8_e4m3fn, and float8_e4m3b11fnuz cannot
-    # hold every float8_e4m3fn value.
+  @parameterized.product(
+      chip=[
+          pltpu.ChipVersion.TPU_7X,
+          pltpu.ChipVersion.TPU_8I,
+          pltpu.ChipVersion.TPU_8T,
+      ],
+      w_dtype=[jnp.float4_e2m1fn, jnp.int4, jnp.uint4],
+  )
+  def test_4bit_weights_resolve_to_fp8_activation(
+      self, chip: pltpu.ChipVersion, w_dtype: jax.typing.DTypeLike
+  ):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+    resolved = _resolve(
+        8, tpu_info=tpu_info, with_down=True, w_dtype=jnp.dtype(w_dtype)
+    )
+    self.assertEqual(resolved.matmul_dtype, jnp.dtype(jnp.float8_e4m3fn))
+    self.assertEqual(resolved.x_quant_block_size, 512)
+    self.assertTrue(resolved.fuse_up_and_down)
+
+  @parameterized.product(
+      chip=[
+          pltpu.ChipVersion.TPU_V5E,
+          pltpu.ChipVersion.TPU_V5P,
+          pltpu.ChipVersion.TPU_V6E,
+      ],
+      w_dtype=[jnp.int4, jnp.uint4],
+  )
+  def test_pre_v7_4bit_int_weights_resolve_to_int8_activation(
+      self, chip: pltpu.ChipVersion, w_dtype: jax.typing.DTypeLike
+  ):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+    resolved = _resolve(
+        8, tpu_info=tpu_info, with_down=True, w_dtype=jnp.dtype(w_dtype)
+    )
+    self.assertEqual(resolved.matmul_dtype, jnp.dtype(jnp.int8))
+    self.assertEqual(resolved.x_quant_block_size, 512)
+    self.assertTrue(resolved.fuse_up_and_down)
+
+  @parameterized.product(
+      chip=[
+          pltpu.ChipVersion.TPU_V4,
+          pltpu.ChipVersion.TPU_7X,
+          pltpu.ChipVersion.TPU_8I,
+          pltpu.ChipVersion.TPU_8T,
+      ],
+      w_dtype=[jnp.int8, jnp.uint8],
+  )
+  def test_int8_weights_without_native_int8_mxu_fall_back_to_unquantized_x(
+      self, chip: pltpu.ChipVersion, w_dtype: jax.typing.DTypeLike
+  ):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+    resolved = _resolve(
+        8, tpu_info=tpu_info, with_down=True, w_dtype=jnp.dtype(w_dtype)
+    )
+    self.assertEqual(resolved.matmul_dtype, jnp.dtype(jnp.bfloat16))
+    self.assertIsNone(resolved.x_quant_block_size)
+
+  @parameterized.named_parameters(
+      ("v6e_fp8_e4m3fn", pltpu.ChipVersion.TPU_V6E, jnp.float8_e4m3fn),
+      ("tpu_8i_fp8_fnuz", pltpu.ChipVersion.TPU_8I, jnp.float8_e4m3b11fnuz),
+  )
+  def test_fp8_weights_without_supported_fp8_activation_fall_back_to_unquantized_x(
+      self, chip: pltpu.ChipVersion, w_dtype: jax.typing.DTypeLike
+  ):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+    resolved = _resolve(8, tpu_info=tpu_info, w_dtype=jnp.dtype(w_dtype))
+    self.assertEqual(resolved.matmul_dtype, jnp.dtype(jnp.bfloat16))
+    self.assertIsNone(resolved.x_quant_block_size)
+
+  def test_unsupported_weight_dtype_raises(self):
     tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
         pltpu.ChipVersion.TPU_V6E
     )
     with self.assertRaisesRegex(
-        NotImplementedError, "No supported fp8 activation dtype"
+        NotImplementedError, "weights are not supported"
     ):
-      _resolve(8, tpu_info=tpu_info, w_dtype=jnp.dtype(jnp.float8_e4m3fn))
+      _resolve(8, tpu_info=tpu_info, w_dtype=jnp.dtype(jnp.float4_e2m1fn))
 
   def test_explicit_matmul_dtype_bypasses_fp8_activation_lookup(self):
     tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
@@ -627,6 +727,56 @@ class MatmulDtypeTest(parameterized.TestCase):
     custom_plan = gmm_plan.RoutingGmmPlan(matmul_dtype=jnp.float8_e4m3fn)
     resolved = _resolve(8, custom_plan, num_w_q_blocks=20)
     self.assertEqual(resolved.matmul_dtype, jnp.float8_e4m3fn)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="unquantized_bf16_defaults_to_bf16",
+          x_dtype=jnp.bfloat16,
+          out_format=None,
+          custom_plan=None,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="unquantized_f32_promotes_default_to_f32",
+          x_dtype=jnp.float32,
+          out_format=None,
+          custom_plan=None,
+          expected=jnp.float32,
+      ),
+      dict(
+          testcase_name="quantized_out_with_f32_x_keeps_bf16",
+          x_dtype=jnp.float32,
+          out_format=out_format_lib.ActivationFormat(
+              dtype=jnp.float8_e4m3fn, quant=out_format_lib.auto_quant
+          ),
+          custom_plan=None,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="explicit_bf16_on_f32_is_preserved",
+          x_dtype=jnp.float32,
+          out_format=None,
+          custom_plan=gmm_plan.RoutingGmmPlan(acc_dtype=jnp.bfloat16),
+          expected=jnp.bfloat16,
+      ),
+  )
+  def test_acc_dtype_resolution(
+      self,
+      x_dtype: jax.typing.DTypeLike,
+      out_format: out_format_lib.ActivationFormat | None,
+      custom_plan: gmm_plan.RoutingGmmPlan | None,
+      expected: jax.typing.DTypeLike,
+  ):
+    resolved = _resolve(
+        8,
+        custom_plan,
+        quantized=False,
+        x_dtype=x_dtype,
+        w_dtype=jnp.dtype(x_dtype),
+        out_format=out_format,
+        size_n=1024,
+    )
+    self.assertEqual(resolved.acc_dtype, jnp.dtype(expected))
 
 
 class NumWBuffersTest(parameterized.TestCase):
@@ -710,8 +860,13 @@ class W2MatmulDtypeTest(parameterized.TestCase):
     self.assertIsNone(_resolve(8, with_down=False).w2_matmul_dtype)
 
   def test_falls_back_to_quantized_lhs_without_mixed_matmul_support(self):
-    # TPU 7x has no native bf16 x int8 matmul.
-    resolved = _resolve(8, with_down=True, w_dtype=jnp.dtype(jnp.int8))
+    # TPU v6e has native int8 x int8, but no native bf16 x int8 matmul.
+    tpu_v6e = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_V6E
+    )
+    resolved = _resolve(
+        8, tpu_info=tpu_v6e, with_down=True, w_dtype=jnp.dtype(jnp.int8)
+    )
     self.assertEqual(resolved.w2_matmul_dtype, jnp.dtype(jnp.int8))
 
   def test_small_w2_quant_block_uses_quantized_lhs(self):
@@ -827,40 +982,73 @@ def _leaf_name(path: jax.tree_util.KeyPath) -> str:
   return jax.tree_util.keystr(path, simple=True, separator=".")
 
 
-def _traced_smem_allocations(
+def _traced_metadata_smem_allocations(
     cfg: gmm_config.RoutingGmmConfig,
-    metadata_in: Any,
-    metadata_scratch: Any,
-    inputs: Any = None,
+    metadata_in: metadata.MetadataInputs[jax.Array],
 ) -> dict[str, int]:
-  """Logical bytes of each SMEM allocation."""
+  """Logical bytes of each SMEM allocation for the metadata helper kernel."""
   if jax.typeof(metadata_in.group_sizes).memory_space != pltpu.SMEM:
     raise ValueError(
         "smem_allocations must be called under jit, where SMEM constraints are"
         " active."
     )
-
   allocs = {}
-  for path, leaf in jax.tree_util.tree_leaves_with_path((metadata_in, inputs)):
+  for path, leaf in jax.tree_util.tree_leaves_with_path(metadata_in):
     if jax.typeof(leaf).memory_space == pltpu.SMEM:
-      key = _leaf_name(path[1:])
+      key = _leaf_name(path)
       assert key not in allocs
       allocs[key] = _shape_bytes(leaf.shape, leaf.dtype)
-  for path, ref in jax.tree_util.tree_leaves_with_path(metadata_scratch):
+  for path, ref in jax.tree_util.tree_leaves_with_path(
+      metadata.MetadataRef.create_smem_types(cfg)
+  ):
     if ref.memory_space == pltpu.SMEM:
       key = _leaf_name(path)
       assert key not in allocs
       allocs[key] = _shape_bytes(ref.shape, ref.dtype)
-  if inputs is not None:
-    for field, idx in (
-        ("gather_idx", inputs.gather_idx),
-        ("scatter_idx", inputs.scatter_idx),
-    ):
-      if idx is not None and jax.typeof(idx).memory_space != pltpu.SMEM:
-        shape = (cfg.plan.num_idx_buffers, cfg.plan.idx_buffer_size)
-        key = f"{field}_buffers"
-        assert key not in allocs
-        allocs[key] = _shape_bytes(shape, idx.dtype)
+  return allocs
+
+
+def _traced_smem_allocations(
+    cfg: gmm_config.RoutingGmmConfig,
+    metadata_ref: metadata.MetadataRef[jax.Array],
+    inputs: sram_io.PipelineInputs[jax.Array],
+) -> dict[str, int]:
+  """Logical bytes of each SMEM allocation for the main routing GMM kernel."""
+  allocs = {}
+  for path, leaf in jax.tree_util.tree_leaves_with_path(metadata_ref):
+    if jax.typeof(leaf).memory_space == pltpu.SMEM:
+      key = _leaf_name(path)
+      assert key not in allocs
+      allocs[key] = _shape_bytes(leaf.shape, leaf.dtype)
+  for path, leaf in jax.tree_util.tree_leaves_with_path(inputs):
+    if jax.typeof(leaf).memory_space == pltpu.SMEM:
+      key = _leaf_name(path)
+      assert key not in allocs
+      allocs[key] = _shape_bytes(leaf.shape, leaf.dtype)
+  pipeline_smem_keys = {
+      (
+          jax.tree_util.GetAttrKey("inputs"),
+          jax.tree_util.GetAttrKey("gather_idx"),
+      ): "gather_idx_buffers",
+      (
+          jax.tree_util.GetAttrKey("inputs"),
+          jax.tree_util.GetAttrKey("scatter_idx"),
+      ): "scatter_idx_buffers",
+      (
+          jax.tree_util.GetAttrKey("out"),
+          jax.tree_util.GetAttrKey("sent_counts"),
+      ): "sent_counts",
+  }
+  pipeline_allocs = sram_io.PipelineAllocs.create(
+      cast(sram_io.PipelineInputs[hijax.TransformedRef], inputs),
+      cast(metadata.MetadataRef[hijax.TransformedRef], metadata_ref),
+      cfg,
+  )
+  for path, ref in jax.tree_util.tree_leaves_with_path(pipeline_allocs):
+    if getattr(ref, "memory_space", None) != pltpu.SMEM:
+      continue
+    key = pipeline_smem_keys.get(path[:2], _leaf_name(path))
+    allocs[key] = allocs.get(key, 0) + _shape_bytes(ref.shape, ref.dtype)
   return allocs
 
 
@@ -901,29 +1089,36 @@ def _trace_and_record(
     row_group,
     gather,
     scatter,
+    raw_metadata,
     *,
     cfg: gmm_config.RoutingGmmConfig,
-    allocs: dict[str, int],
+    metadata_allocs: dict[str, int],
+    gmm_allocs: dict[str, int],
 ) -> None:
-  metadata_in, scratch, inputs, _ = kernel._prepare_kernel_args(
+  metadata_in = metadata._prepare_metadata_inputs(
+      group_sizes, None, cfg, row_group=row_group
+  )
+  metadata_allocs.update(_traced_metadata_smem_allocations(cfg, metadata_in))
+  metadata_ref, inputs, _ = kernel._prepare_kernel_args(
       act_data,
       w_wrapper,
       w2_wrapper,
-      group_sizes,
-      row_group=row_group,
-      group_offset=None,
+      metadata_ref=raw_metadata,
       gather=gather,
       scatter=scatter,
       cfg=cfg,
   )
-  allocs.update(_traced_smem_allocations(cfg, metadata_in, scratch, inputs))
+  gmm_allocs.update(_traced_smem_allocations(cfg, metadata_ref, inputs))
 
 
-def _kernel_smem(cfg: gmm_config.RoutingGmmConfig) -> dict[str, int]:
-  """SMEM allocations that `routing_gmm` hands its kernel for `cfg`."""
+def _kernel_smem_pair(
+    cfg: gmm_config.RoutingGmmConfig,
+) -> tuple[dict[str, int], dict[str, int]]:
+  """Returns `(metadata_allocs, gmm_allocs)` SMEM dicts for `cfg`."""
   sds = jax.ShapeDtypeStruct
   spec_val = cfg.spec
-  allocs = {}
+  metadata_allocs: dict[str, int] = {}
+  gmm_allocs: dict[str, int] = {}
   act_wrapper = arg.ActivationWrapper(
       data=sds(spec_val.x.physical_compact_shape, spec_val.x.dtype),
       scale=None,
@@ -934,7 +1129,16 @@ def _kernel_smem(cfg: gmm_config.RoutingGmmConfig) -> dict[str, int]:
       if spec_val.size_row_group
       else None
   )
-  trace_fn = functools.partial(_trace_and_record, cfg=cfg, allocs=allocs)
+  raw_metadata = jax.tree.map(
+      lambda r: sds(r.shape, r.dtype),
+      metadata.MetadataRef.create_smem_types(cfg),
+  )
+  trace_fn = functools.partial(
+      _trace_and_record,
+      cfg=cfg,
+      metadata_allocs=metadata_allocs,
+      gmm_allocs=gmm_allocs,
+  )
   jax.eval_shape(
       trace_fn,
       act_wrapper,
@@ -944,8 +1148,15 @@ def _kernel_smem(cfg: gmm_config.RoutingGmmConfig) -> dict[str, int]:
       row_group,
       _routing_wrapper(spec_val.gather),
       _routing_wrapper(spec_val.scatter),
+      raw_metadata,
   )
-  return allocs
+  return metadata_allocs, gmm_allocs
+
+
+def _kernel_smem(cfg: gmm_config.RoutingGmmConfig) -> dict[str, int]:
+  """SMEM allocations that `routing_gmm` hands its main kernel for `cfg`."""
+  _, gmm_allocs = _kernel_smem_pair(cfg)
+  return gmm_allocs
 
 
 class SmemBudgetTest(parameterized.TestCase):
@@ -956,34 +1167,18 @@ class SmemBudgetTest(parameterized.TestCase):
     self.assertEqual(_tpu_info().smem_budget_bytes, 596_377)
 
   def test_smem_allocations_outside_jit_raises(self):
-    cfg = _make_config(8, quantized=False)
+    cfg = _make_config(8, quantized=False, row_group=False)
     spec_val = cfg.spec
-    act_wrapper = arg.ActivationWrapper(
-        data=jnp.zeros(spec_val.x.physical_compact_shape, spec_val.x.dtype),
-        scale=None,
-        spec=spec_val.x,
-    )
-    weight_wrapper = arg.SingleWeightWrapper(
-        weight=jnp.zeros(spec_val.w.shape, spec_val.w.dtype),
-        scale=None,
-        bias=None,
-        spec=spec_val.w,
-    )
-    metadata_in, scratch, inputs, _ = kernel._prepare_kernel_args(
-        act_wrapper,
-        weight_wrapper,
-        None,
+    metadata_in = metadata._prepare_metadata_inputs(
         jnp.zeros((spec_val.num_global_groups,), jnp.int32),
+        None,
+        cfg,
         row_group=None,
-        group_offset=None,
-        gather=None,
-        scatter=None,
-        cfg=cfg,
     )
     with self.assertRaisesRegex(
         ValueError, "smem_allocations must be called under jit"
     ):
-      _traced_smem_allocations(cfg, metadata_in, scratch, inputs)
+      _traced_metadata_smem_allocations(cfg, metadata_in)
 
   def test_smem_total_is_derived_from_kernel_args(self):
     # Streamed indices, so the gather and scatter tables are HBM ring buffers.
@@ -991,22 +1186,24 @@ class SmemBudgetTest(parameterized.TestCase):
         live_group_walk=True, smem_indices=False
     )
     cfg = _make_config(4096, custom_plan)
-    allocs = _kernel_smem(cfg)
-    self.assertEqual(allocs["row_group"], 4 * 40960)
+    meta_allocs, gmm_allocs = _kernel_smem_pair(cfg)
+    self.assertEqual(meta_allocs["row_group"], 4 * 40960)
     self.assertEqual(
-        sum(allocs.values()),
-        # group_sizes, group_offset, row_group, tile tables, num_gm, and the
-        # gather and scatter index buffers.
-        4 * 512
-        + 4
-        + 4 * 40960
-        + 3 * (4 * cfg.max_num_gm)
+        sum(meta_allocs.values()),
+        # group_sizes, group_offset, row_group, tile tables, and num_gm.
+        4 * 512 + 4 + 4 * 40960 + 3 * (4 * cfg.max_num_gm) + 4,
+    )
+    self.assertEqual(
+        sum(gmm_allocs.values()),
+        # Tile tables, num_gm, and the gather and scatter index buffers.
+        3 * (4 * cfg.max_num_gm)
         + 4
         + 2 * (4 * cfg.plan.num_idx_buffers * cfg.plan.idx_buffer_size),
     )
-    est = gmm_plan.smem_estimate(cfg.spec, cfg.plan)
-    self.assertEqual(sum(est.values()), sum(allocs.values()))
-    self.assertEqual(est, allocs)
+    meta_est = gmm_plan.metadata_smem_estimate(cfg.spec, cfg.plan)
+    gmm_est = gmm_plan.smem_estimate(cfg.spec, cfg.plan)
+    self.assertEqual(meta_est, meta_allocs)
+    self.assertEqual(gmm_est, gmm_allocs)
 
   def test_forced_walk_raises_under_static_budget(self):
     # 18000 tokens * top-k 10: row_group is 720,000 B, over the 596,377 B
@@ -1023,9 +1220,57 @@ class SmemBudgetTest(parameterized.TestCase):
     self.assertTrue(_resolve(8, row_group=True).live_group_walk)
     self.assertFalse(_resolve(8, row_group=False).live_group_walk)
 
+  def test_compute_metadata_rejects_missing_row_group(self):
+    cfg = _make_config(8, gmm_plan.RoutingGmmPlan(live_group_walk=True))
+    with self.assertRaisesRegex(ValueError, "requires row_group"):
+      metadata.compute_metadata(
+          jnp.zeros((cfg.spec.num_global_groups,), jnp.int32),
+          None,
+          cfg,
+          row_group=None,
+      )
+
+  def test_separate_kernel_smem_budgets_allow_combined_over_budget(self):
+    # row_group (200 KB) lives only in the metadata kernel while gather_idx and
+    # scatter_idx (400 KB) live only in the main kernel; combined > 596,377 B.
+    cfg = _make_config(
+        50000, gmm_plan.RoutingGmmPlan(live_group_walk=True), top_k=1
+    )
+    self.assertTrue(cfg.plan.smem_indices)
+    meta_allocs = gmm_plan.metadata_smem_estimate(cfg.spec, cfg.plan)
+    gmm_allocs = gmm_plan.smem_estimate(cfg.spec, cfg.plan)
+    budget = cfg.tpu_info.smem_budget_bytes
+    self.assertLessEqual(sum(meta_allocs.values()), budget)
+    self.assertLessEqual(sum(gmm_allocs.values()), budget)
+    combined = sum((meta_allocs | gmm_allocs).values())
+    self.assertGreater(combined, budget)
+
+  def test_metadata_kernel_overflow_without_live_walk_raises(self):
+    # Large num_global_groups overflows group_sizes in the metadata kernel even
+    # when live_group_walk=False and main-kernel SMEM fits.
+    with self.assertRaisesRegex(
+        ValueError, "Routing gmm metadata SMEM allocations.*group_sizes"
+    ):
+      _make_config(
+          8,
+          gmm_plan.RoutingGmmPlan(live_group_walk=False),
+          num_experts=150_000,
+          ep_size=100,
+      )
+
+  def test_main_kernel_smem_indices_overflow_raises(self):
+    with self.assertRaisesRegex(
+        ValueError, "Routing gmm SMEM allocations.*smem_indices=False"
+    ):
+      _make_config(
+          80_000,
+          gmm_plan.RoutingGmmPlan(live_group_walk=False, smem_indices=True),
+          top_k=1,
+      )
+
 
 class SmemEstimateMatchesKernelTest(parameterized.TestCase):
-  """Checks that smem_estimate equals the kernel's actual SMEM allocations."""
+  """Checks metadata_smem_estimate and smem_estimate match traced kernels."""
 
   @parameterized.named_parameters(
       dict(
@@ -1108,6 +1353,26 @@ class SmemEstimateMatchesKernelTest(parameterized.TestCase):
           row_group=False,
           live_group_walk=False,
       ),
+      dict(
+          testcase_name="decode_16_fused_remote_walk",
+          num_tokens=16,
+          with_down=True,
+          with_scatter=True,
+          row_group=True,
+          live_group_walk=True,
+          remote_scatter=True,
+          ep_size=8,
+      ),
+      dict(
+          testcase_name="prefill_4096_fused_remote_sorted",
+          num_tokens=4096,
+          with_down=True,
+          with_scatter=True,
+          row_group=True,
+          live_group_walk=False,
+          remote_scatter=True,
+          ep_size=64,
+      ),
   )
   def test_estimate_matches_traced_allocations(
       self,
@@ -1116,6 +1381,8 @@ class SmemEstimateMatchesKernelTest(parameterized.TestCase):
       with_scatter: bool,
       row_group: bool,
       live_group_walk: bool,
+      remote_scatter: bool = False,
+      ep_size: int = 4,
   ):
     custom_plan = gmm_plan.RoutingGmmPlan(live_group_walk=live_group_walk)
     cfg = _make_config(
@@ -1125,11 +1392,22 @@ class SmemEstimateMatchesKernelTest(parameterized.TestCase):
         row_group=row_group,
         with_down=with_down,
         with_scatter=with_scatter,
+        remote_scatter=remote_scatter,
+        ep_size=ep_size,
     )
-    traced = _kernel_smem(cfg)
+    traced_meta, traced = _kernel_smem_pair(cfg)
+    estimated_meta = gmm_plan.metadata_smem_estimate(cfg.spec, cfg.plan)
     estimated = gmm_plan.smem_estimate(cfg.spec, cfg.plan)
+    self.assertEqual(sum(estimated_meta.values()), sum(traced_meta.values()))
+    self.assertEqual(estimated_meta, traced_meta)
     self.assertEqual(sum(estimated.values()), sum(traced.values()))
     self.assertEqual(estimated, traced)
+    if remote_scatter:
+      self.assertEqual(
+          estimated["sent_counts"], 4 * cfg.plan.num_sent_slots * ep_size
+      )
+    else:
+      self.assertNotIn("sent_counts", estimated)
 
   def test_smem_indices_estimate(self):
     cfg = _make_config(16, quantized=True)
@@ -1160,11 +1438,11 @@ class SmemIndicesTest(parameterized.TestCase):
           expected=True,
       ),
       dict(
-          testcase_name="at_threshold", num_tokens=62398, top_k=1, expected=True
+          testcase_name="at_threshold", num_tokens=62614, top_k=1, expected=True
       ),
       dict(
           testcase_name="above_threshold",
-          num_tokens=62399,
+          num_tokens=62615,
           top_k=1,
           expected=False,
       ),
@@ -1174,13 +1452,15 @@ class SmemIndicesTest(parameterized.TestCase):
   ):
     self.assertEqual(_resolve(num_tokens, top_k=top_k).smem_indices, expected)
 
-  def test_smem_indices_accounts_for_row_group_under_live_group_walk(self):
+  def test_smem_indices_independent_of_row_group_under_live_group_walk(self):
+    # row_group lives only in the metadata helper kernel, so live_group_walk
+    # does not take SMEM away from the main kernel's gather/scatter indices.
     self.assertTrue(
         _resolve(
             50000, gmm_plan.RoutingGmmPlan(live_group_walk=False), top_k=1
         ).smem_indices
     )
-    self.assertFalse(
+    self.assertTrue(
         _resolve(
             50000, gmm_plan.RoutingGmmPlan(live_group_walk=True), top_k=1
         ).smem_indices
@@ -1486,6 +1766,97 @@ class VmemEstimateTest(parameterized.TestCase):
         + block_scaled.activation_scale_vmem_bytes(tile_m, k)
         for w, k in weights
     )
+    self.assertEqual(estimate(True) - estimate(False), expected)
+
+
+class E4m3SubchannelPlanTest(parameterized.TestCase):
+  """Checks the planner for e4m3 block scales (nvfp4) with a global scale."""
+
+  @parameterized.named_parameters(
+      # 64 blocks: slices of 64, 32, 16 or 8 blocks are whole packed words.
+      dict(
+          testcase_name="whole_scale_words",
+          size_k2=1024,
+          block_size=16,
+          expected=[1024, 512, 256, 128],
+      ),
+      # 48 blocks: slices of 48, 24, 16 or 8 blocks.
+      dict(
+          testcase_name="whole_scale_words_768",
+          size_k2=768,
+          block_size=16,
+          expected=[768, 384, 256, 128],
+      ),
+      # 8 blocks: slices of 256 or 128 rows hold 2 or 1 blocks, not a whole
+      # packed word of 4.
+      dict(
+          testcase_name="fewer_than_four_blocks_per_slice",
+          size_k2=1024,
+          block_size=128,
+          expected=[1024, 512],
+      ),
+  )
+  def test_tile_k2_candidates(
+      self, size_k2: int, block_size: int, expected: list[int]
+  ):
+    # The w2 matmul goes over k2. The kernel can split k2 into slices of tile_k2
+    # rows and load one slice at a time. The existing rules for a slice:
+    # - it divides k2 evenly and it is a multiple of 128.
+    # New rule: each slice also loads its own block scales, which are packed 4
+    # blocks per 32-bit word ([num_blocks // 4, 4, out]). A slice must hold a
+    # multiple of 4 blocks, unless it is the whole k2 dim.
+    w2 = _make_spec(
+        8,
+        with_down=True,
+        size_k2=size_k2,
+        w_dtype=jnp.dtype(jnp.float4_e2m1fn),
+        w_q_block_size=block_size,
+        e4m3_scale=True,
+    ).w2
+    assert w2 is not None
+    self.assertEqual(
+        gmm_plan._tile_k2_candidates(size_k2, w2, _tpu_info()), expected
+    )
+
+  def test_vmem_estimate_charges_e4m3_scales_and_global_scale(self):
+    num_w_buffers = 3
+
+    def make_spec(e4m3_scale: bool) -> gmm_spec_lib.RoutingGmmSpec:
+      return _make_spec(
+          8,
+          with_down=True,
+          w_dtype=jnp.dtype(jnp.float4_e2m1fn),
+          w_q_block_size=16,
+          e4m3_scale=e4m3_scale,
+      )
+
+    def estimate(e4m3_scale: bool) -> int:
+      gmm_spec = make_spec(e4m3_scale)
+      return gmm_plan._vmem_estimate(
+          x=gmm_spec.x,
+          w=gmm_spec.w,
+          w2=gmm_spec.w2,
+          is_fused_act=gmm_spec.is_fused_act,
+          matmul_dtype=gmm_spec.x.dtype,
+          acc_dtype=jnp.dtype(jnp.bfloat16),
+          out_dtype=gmm_spec.x.dtype,
+          tile_m=128,
+          tile_k=gmm_spec.size_k,
+          tile_k2=gmm_spec.size_k2,
+          tile_n=gmm_spec.size_out_n,
+          num_xo_buffers=2,
+          num_w_buffers=num_w_buffers,
+          tpu_info=_tpu_info(),
+      )
+
+    # Per weight buffer, each block scale drops from 4 bytes (f32) to 1 byte
+    # (e4m3), and each output column adds a 4-byte global scale.
+    gmm_spec = make_spec(e4m3_scale=True)
+    expected = 0
+    for w in (gmm_spec.w, gmm_spec.w2):
+      assert w is not None
+      num_blocks = w.in_size // 16
+      expected += num_w_buffers * w.out_size * (num_blocks * (1 - 4) + 4)
     self.assertEqual(estimate(True) - estimate(False), expected)
 
 
@@ -1817,14 +2188,14 @@ class BufferingAndLookaheadTest(parameterized.TestCase):
     self.assertEqual(resolved.num_xo_buffers, num_xo_buffers)
 
   def test_xo_buffers_respect_smem_budget(self):
-    # row_group with top_k=1 and num_tokens=140000 leaves room for streamed
-    # indices only up to a modest num_xo_buffers without exceeding smem_budget.
+    # Large tile tables leave room for streamed indices only up to a modest
+    # num_xo_buffers without exceeding smem_budget.
     tpu_8i = extended_tpu_info.ExtendedTpuInfo.from_chip(
         pltpu.ChipVersion.TPU_8I
     )
     gmm_spec = _make_spec(
-        140000,
-        top_k=1,
+        1_150_000,
+        top_k=10,
         ep_size=4,
         size_k=256,
         size_n=256,
@@ -1835,7 +2206,9 @@ class BufferingAndLookaheadTest(parameterized.TestCase):
         None, default_dtype=gmm_spec.x.dtype
     )
     resolved = gmm_plan.ResolvedGmmPlan.create(
-        gmm_plan.RoutingGmmPlan(live_group_walk=True, smem_indices=False),
+        gmm_plan.RoutingGmmPlan(
+            tile_m=256, live_group_walk=False, smem_indices=False
+        ),
         spec=gmm_spec,
         out_format=out_fmt,
         tpu_info=tpu_8i,
@@ -2003,8 +2376,96 @@ class PreferredMatmulXDtypeTest(parameterized.TestCase):
           expected=jnp.float8_e4m3fn,
       ),
       dict(
-          testcase_name="int8",
+          testcase_name="int8_falls_back_to_x_dtype",
           w_dtype=jnp.int8,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="int8_falls_back_to_fp32_x_dtype",
+          x_dtype=jnp.float32,
+          w_dtype=jnp.int8,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.float32,
+      ),
+      dict(
+          testcase_name="uint8_falls_back_to_x_dtype",
+          w_dtype=jnp.uint8,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="int4_on_8i",
+          w_dtype=jnp.int4,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.float8_e4m3fn,
+      ),
+      dict(
+          testcase_name="uint4_on_8i",
+          w_dtype=jnp.uint4,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.float8_e4m3fn,
+      ),
+      dict(
+          testcase_name="v2_fp8_falls_back_to_x_dtype",
+          chip=pltpu.ChipVersion.TPU_V2,
+          w_dtype=jnp.float8_e4m3fn,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="v3_int4_falls_back_to_x_dtype",
+          chip=pltpu.ChipVersion.TPU_V3,
+          w_dtype=jnp.int4,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="v4i_int8_falls_back_to_x_dtype",
+          chip=pltpu.ChipVersion.TPU_V4I,
+          w_dtype=jnp.int8,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="v4_int4_falls_back_to_x_dtype",
+          chip=pltpu.ChipVersion.TPU_V4,
+          w_dtype=jnp.int4,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="tpu_7_int4",
+          chip=pltpu.ChipVersion.TPU_7,
+          w_dtype=jnp.int4,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.float8_e4m3fn,
+      ),
+      dict(
+          testcase_name="v6e_int8",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.int8,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.int8,
+      ),
+      dict(
+          testcase_name="v6e_uint8",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.uint8,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.int8,
+      ),
+      dict(
+          testcase_name="v6e_int4",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.int4,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.int8,
+      ),
+      dict(
+          testcase_name="v6e_uint4",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.uint4,
           w_quant=_SUBCHANNEL_512,
           expected=jnp.int8,
       ),
@@ -2016,15 +2477,59 @@ class PreferredMatmulXDtypeTest(parameterized.TestCase):
           expected=jnp.float8_e4m3b11fnuz,
       ),
       dict(
-          testcase_name="v6e_fp8_e4m3fn_unsupported",
+          testcase_name="v6e_fp8_e5m2",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.float8_e5m2,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.float8_e4m3b11fnuz,
+      ),
+      dict(
+          testcase_name="v6e_fp8_e4m3fn_falls_back_to_x_dtype",
           chip=pltpu.ChipVersion.TPU_V6E,
           w_dtype=jnp.float8_e4m3fn,
           w_quant=_SUBCHANNEL_512,
-          expected=None,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="tpu_8i_fp8_fnuz_falls_back_to_x_dtype",
+          w_dtype=jnp.float8_e4m3b11fnuz,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="unsupported_fp8_e4m3fnuz_falls_back_to_x_dtype",
+          w_dtype=jnp.float8_e4m3fnuz,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="unsupported_fp8_e5m2fnuz_falls_back_to_x_dtype",
+          w_dtype=jnp.float8_e5m2fnuz,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="wider_int16_falls_back_to_x_dtype",
+          w_dtype=jnp.int16,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.bfloat16,
       ),
       dict(
           testcase_name="unquantized",
           w_dtype=jnp.bfloat16,
+          w_quant=None,
+          expected=jnp.bfloat16,
+      ),
+      dict(
+          testcase_name="unquantized_fp32",
+          x_dtype=jnp.float32,
+          w_dtype=jnp.float32,
+          w_quant=None,
+          expected=jnp.float32,
+      ),
+      dict(
+          testcase_name="unquantized_fp16",
+          w_dtype=jnp.float16,
           w_quant=None,
           expected=jnp.bfloat16,
       ),
@@ -2065,7 +2570,7 @@ class PreferredMatmulXDtypeTest(parameterized.TestCase):
       w_quant: spec.WeightQuantSpec | None,
       chip: pltpu.ChipVersion = pltpu.ChipVersion.TPU_8I,
       matmul_dtype: jax.typing.DTypeLike | None = None,
-      expected: jax.typing.DTypeLike | None,
+      expected: jax.typing.DTypeLike,
   ):
     tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
     plan = (
@@ -2080,8 +2585,41 @@ class PreferredMatmulXDtypeTest(parameterized.TestCase):
         w=self._make_w(w_dtype, w_quant),
         tpu_info=tpu_info,
     )
-    expected_dtype = None if expected is None else jnp.dtype(expected)
-    self.assertEqual(actual, expected_dtype)
+    self.assertEqual(actual, jnp.dtype(expected))
+
+  @parameterized.product(
+      chip=[
+          pltpu.ChipVersion.TPU_V2,
+          pltpu.ChipVersion.TPU_V3,
+          pltpu.ChipVersion.TPU_V4I,
+          pltpu.ChipVersion.TPU_V4,
+          pltpu.ChipVersion.TPU_V5E,
+          pltpu.ChipVersion.TPU_V5P,
+          pltpu.ChipVersion.TPU_V6E,
+      ],
+      matmul_dtype=[None, jnp.bfloat16],
+  )
+  def test_preferred_matmul_x_dtype_unsupported_weight_raises(
+      self,
+      *,
+      chip: pltpu.ChipVersion,
+      matmul_dtype: jax.typing.DTypeLike | None,
+  ):
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(chip)
+    plan = (
+        None
+        if matmul_dtype is None
+        else gmm_plan.RoutingGmmPlan(matmul_dtype=matmul_dtype)
+    )
+    with self.assertRaisesRegex(
+        NotImplementedError, "weights are not supported"
+    ):
+      gmm_plan.preferred_matmul_x_dtype(
+          plan,
+          x_dtype=jnp.bfloat16,
+          w=self._make_w(jnp.float4_e2m1fn, _SUBCHANNEL_512),
+          tpu_info=tpu_info,
+      )
 
   @parameterized.named_parameters(
       dict(
@@ -2103,8 +2641,41 @@ class PreferredMatmulXDtypeTest(parameterized.TestCase):
           expected=jnp.float8_e4m3fn,
       ),
       dict(
-          testcase_name="int8",
+          testcase_name="int4_kind_mismatch_on_8i",
+          w_dtype=jnp.int4,
+          w_quant=_SUBCHANNEL_512,
+          expected=None,
+      ),
+      dict(
+          testcase_name="uint4_kind_mismatch_on_8i",
+          w_dtype=jnp.uint4,
+          w_quant=_SUBCHANNEL_512,
+          expected=None,
+      ),
+      dict(
+          testcase_name="int8_unsupported_on_8i",
           w_dtype=jnp.int8,
+          w_quant=_SUBCHANNEL_512,
+          expected=None,
+      ),
+      dict(
+          testcase_name="v6e_int8",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.int8,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.int8,
+      ),
+      dict(
+          testcase_name="v6e_int4",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.int4,
+          w_quant=_SUBCHANNEL_512,
+          expected=jnp.int8,
+      ),
+      dict(
+          testcase_name="v6e_uint4",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.uint4,
           w_quant=_SUBCHANNEL_512,
           expected=jnp.int8,
       ),
@@ -2119,6 +2690,13 @@ class PreferredMatmulXDtypeTest(parameterized.TestCase):
           testcase_name="v6e_fp8_e4m3fn",
           chip=pltpu.ChipVersion.TPU_V6E,
           w_dtype=jnp.float8_e4m3fn,
+          w_quant=_SUBCHANNEL_512,
+          expected=None,
+      ),
+      dict(
+          testcase_name="v6e_fp4",
+          chip=pltpu.ChipVersion.TPU_V6E,
+          w_dtype=jnp.float4_e2m1fn,
           w_quant=_SUBCHANNEL_512,
           expected=None,
       ),

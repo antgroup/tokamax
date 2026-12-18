@@ -30,6 +30,17 @@ from tokamax._src.ops.batched_rpa.kernel import schedule
 from tokamax._src.ops.batched_rpa.kernel import vmem_ldst
 
 
+@dataclasses.dataclass(frozen=True)
+class _MaskParams:
+  """Per-step QK mask inputs for boundary steps (omitted on interior steps)."""
+
+  causal_offset: Sequence[jax.Array]
+  k_min: Sequence[jax.Array] | None = None
+  k_max: Sequence[jax.Array] | None = None
+  q_idx_base: Sequence[jax.Array] | None = None
+  page_bitmask_vref: jax.Ref | None = None
+
+
 def _attend_subchunks(
     q: jax.Array,
     k: jax.Array,
@@ -37,23 +48,29 @@ def _attend_subchunks(
     *,
     k_scale: jax.Array | float | None,
     v_scale: jax.Array | float | None,
-    causal_offset: Sequence[jax.Array],
-    k_min: Sequence[jax.Array] | None,
-    k_max: Sequence[jax.Array] | None,
+    mask_params: _MaskParams | None = None,
     is_last_k: Sequence[jax.Array | bool],
     m_scratch_ref: jax.Ref,
     l_scratch_ref: jax.Ref,
     acc_scratch_ref: jax.Ref,
-    attention_sink_ref: jax.Ref | None,
+    attention_sink_ref: jax.Ref | None = None,
     cfgs: configs.RpaConfigs,
-) -> tuple[jax.Array, jax.Array, jax.Array | None]:
-  """Pipelines `QK[c]` with `PV[c - 1]` across `bq_c_sz` sub-chunks."""
-  m_val = m_scratch_ref[...]
-  l_val = l_scratch_ref[...]
-  acc_val = acc_scratch_ref[...]
+) -> tuple[jax.Array, jax.Array, jax.Array | None] | None:
+  """Pipelines `QK[c]` with `PV[c - 1]` across `bq_c_sz` sub-chunks.
+
+  When `mask_params` is `None` (interior step), skips QK masking and returns
+  `None` because interior steps never commit O/LSE.
+  """
   sink_val = None
   if attention_sink_ref is not None:
     sink_val = jnp.concat([attention_sink_ref[...]] * cfgs.bq_c_sz, axis=1)
+
+  page_bitmask_kv_words = None
+  if cfgs.serve.has_page_bitmask and mask_params is not None:
+    assert mask_params.page_bitmask_vref is not None
+    page_bitmask_kv_words = attention.expand_page_bitmask(
+        mask_params.page_bitmask_vref, cfgs=cfgs
+    )
 
   l_new_list = []
   m_new_list = []
@@ -66,26 +83,31 @@ def _attend_subchunks(
     q_end = bq_end * cfgs.aligned_num_q_heads_per_kv_head
     q_slice = slice(q_start, q_end)
 
-    custom_mask = attention.build_qk_mask(
-        shape=(
-            cfgs.batch_size,
-            cfgs.model.num_kv_heads,
-            q_end - q_start,
-            cfgs.bkv_sz,
-        ),
-        bq_start=bq_start,
-        causal_offset=causal_offset,
-        k_min=k_min,
-        k_max=k_max,
-        cfgs=cfgs,
-    )
+    if mask_params is None:
+      custom_mask = None
+    else:
+      custom_mask = attention.build_qk_mask(
+          shape=(
+              cfgs.batch_size,
+              cfgs.model.num_kv_heads,
+              q_end - q_start,
+              cfgs.bkv_sz,
+          ),
+          bq_start=bq_start,
+          causal_offset=mask_params.causal_offset,
+          k_min=mask_params.k_min,
+          k_max=mask_params.k_max,
+          q_idx_base=mask_params.q_idx_base,
+          page_bitmask_kv_words=page_bitmask_kv_words,
+          cfgs=cfgs,
+      )
 
     p, alpha_list, m_next_chunk, l_next_chunk, m_carry, l_carry = (
         attention.qk_softmax_step(
             q[:, :, q_slice],
             k,
-            m_val[:, q_slice],
-            l_val[:, q_slice],
+            m_scratch_ref[:, q_slice],
+            l_scratch_ref[:, q_slice],
             is_last_k,
             custom_mask=custom_mask,
             cfgs=cfgs,
@@ -95,9 +117,10 @@ def _attend_subchunks(
     )
     m_scratch_ref[:, q_slice] = m_carry
     l_scratch_ref[:, q_slice] = l_carry
-    if cfgs.serve.return_lse:
-      m_new_list.append(m_next_chunk)
-    l_new_list.append(l_next_chunk)
+    if mask_params is not None:
+      if cfgs.serve.return_lse:
+        m_new_list.append(m_next_chunk)
+      l_new_list.append(l_next_chunk)
 
     if prev_p is not None:
       assert prev_alpha_list is not None and prev_q_slice is not None
@@ -105,14 +128,15 @@ def _attend_subchunks(
           prev_p,
           v,
           prev_alpha_list,
-          acc_val[:, prev_q_slice],
+          acc_scratch_ref[:, prev_q_slice],
           is_last_k,
           cfgs=cfgs,
           v_scale=v_scale,
           attention_sink=sink_val,
       )
       acc_scratch_ref[:, prev_q_slice] = o_carry
-      acc_new_list.append(o_next_chunk)
+      if mask_params is not None:
+        acc_new_list.append(o_next_chunk)
 
     prev_p = p
     prev_alpha_list = alpha_list
@@ -127,13 +151,15 @@ def _attend_subchunks(
       prev_p,
       v,
       prev_alpha_list,
-      acc_val[:, prev_q_slice],
+      acc_scratch_ref[:, prev_q_slice],
       is_last_k,
       cfgs=cfgs,
       v_scale=v_scale,
       attention_sink=sink_val,
   )
   acc_scratch_ref[:, prev_q_slice] = o_carry
+  if mask_params is None:
+    return None
   acc_new_list.append(o_next_chunk)
 
   m_next = (
@@ -211,14 +237,34 @@ def rpa_body(
     l_scratch_ref: jax.Ref,
     acc_scratch_ref: jax.Ref,
     *,
+    page_bitmask_vref: jax.Ref | None = None,
     attention_sink_ref: jax.Ref | None,
     cfgs: configs.RpaConfigs,
     start_next_fetch: Callable[[], None],
     start_kv_writeback: Callable[[], None],
+    is_interior: bool = False,
 ) -> None:
   """Executes one step of the Batched RPA attention pipeline."""
   del slot
   kv_in_vref = pltpu.annotate(kv_in_vref, no_hazard_no_deps=True)
+  if is_interior:
+    start_next_fetch()
+    q = vmem_ldst.load_q_tile(q_vref, cfgs=cfgs)
+    k, v, k_scale, v_scale = vmem_ldst.load_kv_tile(kv_in_vref, cfgs=cfgs)
+    _attend_subchunks(
+        q,
+        k,
+        v,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        is_last_k=(False,) * cfgs.batch_size,
+        m_scratch_ref=m_scratch_ref,
+        l_scratch_ref=l_scratch_ref,
+        acc_scratch_ref=acc_scratch_ref,
+        cfgs=cfgs,
+    )
+    return
+
   metas = [schedule_ref.tile_meta[step, b] for b in range(cfgs.batch_size)]
 
   # 1. Stitch staged new KV into cache prefix (SEQ_ALONG_LANE) and write back.
@@ -257,6 +303,14 @@ def rpa_body(
       if scope == configs.AttentionScope.CACHE_ONLY or not cfgs.model.causal
       else None
   )
+  # Page bit `t` belongs to query `t` of its sequence. The scheduler stores
+  # `causal_offset = k_pos - q_pos` and `k_min = q_offset - k_pos`, so
+  # `-(causal_offset + k_min)` is the index of this Q block's first query.
+  q_idx_base = (
+      [-(m.causal_offset + m.k_min) for m in metas]
+      if cfgs.serve.has_page_bitmask
+      else None
+  )
   is_last_k_any = [m.is_last_k != 0 for m in metas]
   is_last_k_done = [m.is_final_k for m in metas]
 
@@ -264,15 +318,20 @@ def rpa_body(
   k, v, k_scale, v_scale = vmem_ldst.load_kv_tile(kv_in_vref, cfgs=cfgs)
 
   # 3. Run FlashAttention over the loaded Q/KV tile.
-  acc_next, l_next, m_next = _attend_subchunks(
+  mask_params = _MaskParams(
+      causal_offset=causal_offset,
+      k_min=k_min,
+      k_max=k_max,
+      q_idx_base=q_idx_base,
+      page_bitmask_vref=page_bitmask_vref,
+  )
+  res = _attend_subchunks(
       q,
       k,
       v,
       k_scale=k_scale,
       v_scale=v_scale,
-      causal_offset=causal_offset,
-      k_min=k_min,
-      k_max=k_max,
+      mask_params=mask_params,
       is_last_k=is_last_k_any,
       m_scratch_ref=m_scratch_ref,
       l_scratch_ref=l_scratch_ref,
@@ -280,6 +339,8 @@ def rpa_body(
       attention_sink_ref=attention_sink_ref,
       cfgs=cfgs,
   )
+  assert res is not None
+  acc_next, l_next, m_next = res
 
   # 4. Normalize and store completed lanes into output VMEM slots.
   _store_outputs(
@@ -308,6 +369,8 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
     name += "-full"
   if not cfgs.model.causal:
     name += "-nc"
+  if cfgs.serve.has_page_bitmask:
+    name += "-pbm"
   return name
 
 
@@ -335,6 +398,7 @@ def rpa_kernel(
     *,
     cfgs: configs.RpaConfigs,
     smem_prefetch: schedule.SmemPrefetch,
+    page_bitmask_hbm: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
   """Launches the Batched RPA attention Pallas kernel over `schedule_hbm`.
 
@@ -350,12 +414,17 @@ def rpa_kernel(
       DMAs are started before this kernel and waited on inside it. The schedule
       chunk buffers hold the first schedule chunk on entry and are the kernel's
       only SMEM schedule buffers: later chunks are DMA'd into them in place.
+    page_bitmask_hbm: `int32[max_num_seqs, max_k_tiles, num_lanes]` page
+      bitmask rows when `cfgs.serve.has_page_bitmask`, else `None`.
 
   Returns:
     `(o_hbm, kv_cache_hbm, lse_hbm)`; `lse_hbm` is `None` unless
     `cfgs.serve.return_lse`.
   """
   return_lse = cfgs.serve.return_lse
+  has_page_bitmask = cfgs.serve.has_page_bitmask
+  if has_page_bitmask:
+    assert page_bitmask_hbm is not None
 
   def ragged_paged_attention_pipeline(
       # Scalar prefetch.
@@ -368,6 +437,7 @@ def rpa_kernel(
       lse_hbm_ref: jax.Ref | None,
       attention_sink_ref: jax.Ref | None,
       prefetch_sem: jax.Ref,
+      page_bitmask_hbm_ref: jax.Ref | None,
       # Outputs.
       o_hbm_ref: jax.Ref,
       o_kv_cache_hbm_ref: jax.Ref,
@@ -380,6 +450,11 @@ def rpa_kernel(
     q_alloc, kv_cache_alloc, o_alloc, lse_alloc = memory_ref.create_allocs(
         kv_cache_hbm_ref, q_hbm_ref, lse_hbm_ref, cfgs
     )
+    page_bitmask_alloc = (
+        memory_ref.create_page_bitmask_alloc(cfgs)
+        if has_page_bitmask
+        else None
+    )
 
     max_steps_ub = schedule.RpaSchedule.max_steps_ub(cfgs)
     assert max_steps_ub % schedule.RpaSchedule.DMA_STEP_ALIGN == 0
@@ -388,12 +463,24 @@ def rpa_kernel(
     actual_steps = schedule_smem_ref.actual_steps[0]
 
     @pl.with_scoped(
-        final_allocs=(q_alloc, kv_cache_alloc, o_alloc, lse_alloc),
+        final_allocs=(
+            q_alloc,
+            kv_cache_alloc,
+            o_alloc,
+            lse_alloc,
+            page_bitmask_alloc,
+        ),
         dma_sem=pltpu.SemaphoreType.DMA((1,)),
         scratches=vmem_ldst.SoftmaxScratch.scratch_shapes(cfgs),
     )
     def _run(final_allocs, dma_sem, scratches):
-      q_alloc, kv_cache_alloc, o_alloc, lse_alloc = final_allocs
+      (
+          q_alloc,
+          kv_cache_alloc,
+          o_alloc,
+          lse_alloc,
+          page_bitmask_alloc,
+      ) = final_allocs
 
       def zero_input_slot(slot: int, is_first):
         @pl.when(is_first)
@@ -428,6 +515,12 @@ def rpa_kernel(
             if return_lse
             else None
         )
+        if page_bitmask_alloc is not None:
+          page_bitmask_bound = page_bitmask_alloc.bind(
+              src_ref=(page_bitmask_hbm_ref, schedule_ref)
+          )
+        else:
+          page_bitmask_bound = None
 
         def compute_fn(
             step,
@@ -436,6 +529,8 @@ def rpa_kernel(
             out_slot,
             start_next_fetch,
             start_kv_writeback,
+            *,
+            is_interior=False,
         ):
           del total_steps
           rpa_body(
@@ -449,10 +544,16 @@ def rpa_kernel(
               scratches[0],
               scratches[1],
               scratches[2],
+              page_bitmask_vref=(
+                  page_bitmask_alloc.window_ref.at[slot]
+                  if page_bitmask_alloc is not None
+                  else None
+              ),
               attention_sink_ref=attention_sink_ref,
               cfgs=cfgs,
               start_next_fetch=start_next_fetch,
               start_kv_writeback=start_kv_writeback,
+              is_interior=is_interior,
           )
 
         pipeline.run_manual_triple_buffer(
@@ -462,6 +563,8 @@ def rpa_kernel(
             o_bound,
             kv_bound,
             lse_bref=lse_bound,
+            page_bitmask_bref=page_bitmask_bound,
+            is_interior_step=schedule_ref.step_is_interior,
             init_slot_fn=lambda slot: zero_input_slot(slot, is_first),
             post_init_fn=lambda: post_init(is_first),
         )
@@ -545,6 +648,9 @@ def rpa_kernel(
               if attention_sink_hbm is not None
               else None,
               pl.BlockSpec(memory_space=pltpu.SEMAPHORE),  # prefetch_sem
+              pl.BlockSpec(memory_space=pltpu.HBM)
+              if has_page_bitmask
+              else None,
           ],
           out_specs=[
               pl.BlockSpec(memory_space=pltpu.HBM),
@@ -575,7 +681,8 @@ def rpa_kernel(
       lse_hbm if return_lse else None,
       None
       if attention_sink_hbm is None
-      else attention_sink_hbm.astype(cfgs.layout.softmax_dtype),
+      else attention_sink_hbm.astype(cfgs.layout.softmax_acc_dtype),
       smem_prefetch.sem,
+      page_bitmask_hbm if has_page_bitmask else None,
   )
   return o_out, kv_out, lse_out

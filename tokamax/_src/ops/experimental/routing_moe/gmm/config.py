@@ -98,6 +98,16 @@ def _check_lhs_not_narrower(lhs_dtype: jnp.dtype, w_dtype: jnp.dtype) -> None:
     )
 
 
+def _check_acc_not_narrower(
+    acc_dtype: jnp.dtype, dst_dtype: jnp.dtype, dst_name: str
+) -> None:
+  if not extended_tpu_info.fits_in(dst_dtype, acc_dtype):
+    raise ValueError(
+        f"acc_dtype ({acc_dtype}) must not be narrower than {dst_name}"
+        f" ({dst_dtype})."
+    )
+
+
 def _is_prequantized_matmul_supported(
     x_dtype: jnp.dtype,
     w_dtype: jnp.dtype,
@@ -356,6 +366,12 @@ class RoutingGmmConfig:
     self._validate_out()
     self._validate_tiling()
     self._validate_buffers()
+    # Metadata helper and main kernel have separate SMEM lifetimes and budgets.
+    plan_lib.check_smem(
+        plan_lib.metadata_smem_estimate(self.spec, self.plan),
+        self.tpu_info,
+        kernel_name="Routing gmm metadata",
+    )
     plan_lib.check_smem(
         plan_lib.smem_estimate(self.spec, self.plan), self.tpu_info
     )
@@ -522,6 +538,11 @@ class RoutingGmmConfig:
       raise NotImplementedError(
           "Unquantized output dtype conversion is not supported yet."
       )
+    if out_spec.dtype not in (jnp.bfloat16.dtype, jnp.float32.dtype):
+      raise NotImplementedError(
+          "Unquantized output dtype must be bfloat16 or float32. Got"
+          f" {out_spec.dtype}."
+      )
     if self.plan.num_stash_buffers is not None:
       raise ValueError(
           "plan.num_stash_buffers has no effect when output is not quantized."
@@ -536,8 +557,32 @@ class RoutingGmmConfig:
     out_spec = self.out.spec
     if out_spec.quant is None:
       self._validate_unquantized_out(out_spec)
-      return
+      _check_acc_not_narrower(
+          self.plan.acc_dtype, out_spec.dtype, "output dtype"
+      )
+    else:
+      self._validate_quantized_out(out_spec)
+      assert self.plan.stash_dtype is not None
+      _check_acc_not_narrower(
+          self.plan.acc_dtype, self.plan.stash_dtype, "stash_dtype"
+      )
 
+    if self.out.mode == RoutingMode.REMOTE:
+      # Ensure a single positive integer (31-bits) can house both
+      # 1. number of devices.
+      # 2. number of maximum possible received rows.
+      if self.remote_sem_shift <= 0 or out_spec.row_size >= (
+          1 << self.remote_sem_shift
+      ):
+        raise ValueError(
+            "Remote scatter semaphore (31 bits) cannot pack"
+            f" size_ep={self.spec.size_ep} and row_size={out_spec.row_size}."
+        )
+
+  def _validate_quantized_out(
+      self, out_spec: tensor_spec.ActivationSpec
+  ) -> None:
+    """Validates quantized output dtype and stash overrides."""
     if self.spec.scatter is None:
       raise NotImplementedError("Quantized output needs a scatter.")
     if not isinstance(out_spec.quant, tensor_spec.LaneStridedQuantSpec):
@@ -557,14 +602,6 @@ class RoutingGmmConfig:
       raise NotImplementedError(
           "stash_dtype other than bfloat16 is not supported yet. Got"
           f" {self.plan.stash_dtype}."
-      )
-    chunk_cols = (
-        layout_util.get_packing(out_spec.dtype) * self.tpu_info.num_lanes
-    )
-    if self.spec.size_out_n % chunk_cols:
-      raise ValueError(
-          f"Output cols {self.spec.size_out_n} must fill whole"
-          f" {out_spec.dtype} chunks."
       )
     if out_spec.quant.block_col_size != self.plan.tile_n:
       raise ValueError(
@@ -589,13 +626,10 @@ class RoutingGmmConfig:
       )
     if is_k_tiled:
       raise NotImplementedError("K dim tiling is not supported yet.")
-    x_chunk_cols = (
-        layout_util.get_packing(self.x.spec.dtype) * self.tpu_info.num_lanes
-    )
-    if self.plan.tile_k % x_chunk_cols != 0:
+    if self.plan.tile_k % self.tpu_info.num_lanes != 0:
       raise ValueError(
-          f"tile_k ({self.plan.tile_k}) must be a multiple of the input's"
-          f" compact chunk width ({x_chunk_cols})."
+          f"tile_k ({self.plan.tile_k}) must be a multiple of"
+          f" {self.tpu_info.num_lanes}."
       )
 
   def _validate_w2_tiling(self) -> None:
@@ -613,28 +647,44 @@ class RoutingGmmConfig:
           f"tile_k2 ({self.plan.tile_k2}) must be a multiple of"
           f" {self.tpu_info.num_lanes}."
       )
-    w2_quant = self.spec.w2.quant
-    if w2_quant is not None:
-      if isinstance(w2_quant, tensor_spec.BlockScaledQuantSpec):
-        if self.num_k2 > 1:
-          raise NotImplementedError(
-              "k2 tiling is not supported with BlockScaledQuantSpec."
-          )
-      elif isinstance(w2_quant, tensor_spec.SubchannelQuantSpec):
-        sizes = (self.plan.tile_k2, w2_quant.block_size)
-        if max(sizes) % min(sizes) != 0:
-          raise ValueError(
-              f"tile_k2 ({self.plan.tile_k2}) and the w2 quantization block"
-              f" size ({w2_quant.block_size}) must divide one"
-              " another."
-          )
-      else:
-        raise NotImplementedError(
-            f"Fused w2 does not support {type(w2_quant).__name__}."
-        )
+    self._validate_w2_quant_tiling(size_k2)
     if self.plan.tile_n != self.spec.size_out_n:
       raise NotImplementedError(
           "N dim tiling is not supported when w2 is fused."
+      )
+
+  def _validate_w2_quant_tiling(self, size_k2: int) -> None:
+    """Validates the k2 tiling of the fused w2 against its quantization."""
+    assert self.spec.w2 is not None and self.plan.tile_k2 is not None
+    w2_quant = self.spec.w2.quant
+    if w2_quant is None:
+      return
+    if isinstance(w2_quant, tensor_spec.BlockScaledQuantSpec):
+      if self.num_k2 > 1:
+        raise NotImplementedError(
+            "k2 tiling is not supported with BlockScaledQuantSpec."
+        )
+    elif isinstance(w2_quant, tensor_spec.SubchannelQuantSpec):
+      sizes = (self.plan.tile_k2, w2_quant.block_size)
+      if max(sizes) % min(sizes) != 0:
+        raise ValueError(
+            f"tile_k2 ({self.plan.tile_k2}) and the w2 quantization block"
+            f" size ({w2_quant.block_size}) must divide one"
+            " another."
+        )
+      if not plan_lib.k2_slice_holds_whole_scale_words(
+          self.plan.tile_k2, size_k2, self.spec.w2
+      ):
+        num_blocks = max(1, self.plan.tile_k2 // w2_quant.block_size)
+        raise ValueError(
+            f"tile_k2 ({self.plan.tile_k2}) holds {num_blocks} scale"
+            " blocks per slice, which must be a multiple of"
+            f" {self.spec.w2.scale_packing} unless tile_k2 equals"
+            f" size_k2 ({size_k2})."
+        )
+    else:
+      raise NotImplementedError(
+          f"Fused w2 does not support {type(w2_quant).__name__}."
       )
 
   def _validate_n_tiling(self) -> None:
@@ -644,10 +694,18 @@ class RoutingGmmConfig:
           f"tile_n ({self.plan.tile_n}) must divide the output width"
           f" ({self.spec.size_out_n})."
       )
-    if self.out.spec.num_logical_chunks % self.num_n != 0:
+    if self.plan.tile_n % self.tpu_info.num_lanes != 0:
+      raise ValueError(
+          f"tile_n ({self.plan.tile_n}) must be a multiple of"
+          f" {self.tpu_info.num_lanes}."
+      )
+    out_chunk_cols = (
+        layout_util.get_packing(self.out.spec.dtype) * self.tpu_info.num_lanes
+    )
+    if self.num_n > 1 and self.plan.tile_n % out_chunk_cols != 0:
       raise ValueError(
           f"tile_n ({self.plan.tile_n}) must be a multiple of the output's"
-          " compact chunk width."
+          f" compact chunk width ({out_chunk_cols})."
       )
 
   def _validate_m_tiling(self) -> None:
@@ -694,6 +752,12 @@ class RoutingGmmConfig:
           "prefetched_x=True requires LOCAL input routing in VMEM,"
           " smem_indices=True, and size_m > 0."
       )
+    if self.defer_out_to_stash:
+      if self.plan.num_stash_buffers is None or self.plan.num_stash_buffers < 2:
+        raise ValueError(
+            "num_stash_buffers must be larger than 2. Got"
+            f" {self.plan.num_stash_buffers}"
+        )
 
   @property
   def idx_window(self) -> IndexWindow:
@@ -714,6 +778,11 @@ class RoutingGmmConfig:
     """Maximum number of possible tiles."""
     max_num_single_group = pl.cdiv(self.spec.size_out_m, self.plan.tile_m)
     return self.spec.size_local_groups + max_num_single_group
+
+  @property
+  def sink_gm_id(self) -> int:
+    """Sentinel tile index storing zeroed metadata for out-of-range steps."""
+    return self.max_num_gm - 1
 
   @property
   def num_n(self) -> int:
@@ -741,6 +810,21 @@ class RoutingGmmConfig:
     return self.spec.is_fused_act and self.num_n == 1 and self.num_k2 == 1
 
   @property
+  def defer_out_to_stash(self) -> bool:
+    """Whether output VMEM writes are deferred to `out_stash` until copy-out."""
+    return self.out.spec.quant is not None
+
+  @property
+  def metadata_kernel_name(self) -> str:
+    """Kernel name for the standalone tile-metadata helper kernel."""
+    walk = "live" if self.plan.live_group_walk else "sorted"
+    return (
+        f"routing_gmm_metadata-{walk}"
+        f"-g{self.spec.size_local_groups}-m{self.spec.size_out_m}"
+        f"-tm{self.plan.tile_m}"
+    )
+
+  @property
   def kernel_name(self) -> str:
     """Kernel name encoding the modes, shapes and tiling."""
     name = f"routing_gmm-{self.x.mode}-{self.out.mode}"
@@ -754,6 +838,15 @@ class RoutingGmmConfig:
       name += f"-tk2{self.plan.tile_k2}"
     name += f"-tn{self.plan.tile_n}"
     return name
+
+  @property
+  def remote_sem_shift(self) -> int:
+    """Bit shift separating peer arrival count and received row count."""
+    # Following upper bits are used to keep track of number of devices that has
+    # sent semaphore to the current device.
+    # TODO: Optimize further so that only (size_ep - 1).bit_length()
+    # number of bits are needed.
+    return 31 - self.spec.size_ep.bit_length()
 
   @property
   def kernel_metadata(self) -> dict[str, str]:

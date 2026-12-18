@@ -205,6 +205,7 @@ def _fwd_mega_kernel_native_segids(
 ):
   """Native segment_ids mega kernel body."""
   i_b = pl.program_id(1)
+  kind = jnp.int32(CHUNK_KIND_ALL_PAD)
   if SEGMENT_LOCAL:
     i_s = pl.program_id(2)
     i_c_local = pl.program_id(3)
@@ -256,22 +257,20 @@ def _fwd_mega_kernel_native_segids(
     return jnp.where(use_second, seg_second_half, seg_first_half)
 
   if SEGMENT_LOCAL:
-    pass
-  elif PACKED_METADATA:
-    packed_metadata = chunk_kind_meta_ref[i_b, i_c]
-    encoded_kind = packed_metadata
-    first_seg = (packed_metadata >> jnp.int32(3)) & jnp.int32(0x3FFF)
-    last_seg = (packed_metadata >> jnp.int32(17)) & jnp.int32(0x3FFF)
+    is_general_boundary = jnp.bool_(False)
   else:
-    encoded_kind = chunk_kind_meta_ref[i_b, i_c]
-    first_seg = seg_first_meta_ref[i_b, i_c]
-    last_seg = seg_last_meta_ref[i_b, i_c]
-  if not SEGMENT_LOCAL:
+    if PACKED_METADATA:
+      packed_metadata = chunk_kind_meta_ref[i_b, i_c]
+      encoded_kind = packed_metadata
+      first_seg = (packed_metadata >> jnp.int32(3)) & jnp.int32(0x3FFF)
+      last_seg = (packed_metadata >> jnp.int32(17)) & jnp.int32(0x3FFF)
+    else:
+      encoded_kind = chunk_kind_meta_ref[i_b, i_c]
+      first_seg = seg_first_meta_ref[i_b, i_c]
+      last_seg = seg_last_meta_ref[i_b, i_c]
     kind = encoded_kind & jnp.int32(0x3)
     is_last_real = (encoded_kind & jnp.int32(CHUNK_FLAG_LAST_REAL)) != 0
     is_general_boundary = encoded_kind < 0
-  else:
-    is_general_boundary = jnp.bool_(False)
 
   if DIRECT_INPUT_DMA:
 
@@ -502,6 +501,7 @@ def _fwd_mega_kernel_native_segids(
       if i_sc == 0:
         k_eng_prefix = k_eng_current
       else:
+        assert k_eng_prefix is not None and prev_gn is not None
         ref_decay = jnp.exp2(gn - prev_gn)
         k_eng_prefix = jnp.concatenate(
             [k_eng_prefix * ref_decay, k_eng_current],
@@ -535,6 +535,7 @@ def _fwd_mega_kernel_native_segids(
       Aqk_rows.append(Aqk_r)
       L_rows.append(Akk_r)
 
+    assert k_eng_prefix is not None and prev_gn is not None
     g_last = g_cumsum[:, BT - 1 : BT, :]
     kg = k_eng_prefix * jnp.exp2(g_last - prev_gn)
     Aqk = jnp.concatenate(Aqk_rows, axis=1)
@@ -551,6 +552,7 @@ def _fwd_mega_kernel_native_segids(
         preferred_element_type=jnp.float32,
     )
 
+    A_inv = None
     if USE_NEUMANN:
       BC_inv = INV_BC
       NC_inv = BT // BC_inv
@@ -670,6 +672,7 @@ def _fwd_mega_kernel_native_segids(
     b_h_new = b_h * jnp.exp2(b_gk_last)[:, :, None] + b_o_h[:, BT:]
     scratch_ref[...] = b_h_new
     if STORE_RESIDUALS:
+      assert A_inv is not None
       if RESIDUAL_CHUNK_LAYOUT:
         Aqk_ref[:, 0, 0] = Aqk.astype(Aqk_ref.dtype)
         Akk_ref[:, 0, 0] = A_inv.astype(Akk_ref.dtype)
@@ -829,6 +832,7 @@ def _fwd_mega_kernel_native_segids(
       if i_sc == 0:
         k_eng_prefix = k_eng_current
       else:
+        assert k_eng_prefix is not None and prev_gn is not None
         ref_decay = jnp.exp2(gn - prev_gn)
         k_eng_prefix = jnp.concatenate(
             [k_eng_prefix * ref_decay, k_eng_current],
@@ -874,6 +878,7 @@ def _fwd_mega_kernel_native_segids(
         precision=OUTPUT_PRECISION,
         preferred_element_type=jnp.float32,
     )
+    A_inv = None
     if USE_NEUMANN:
       BC_inv = INV_BC
       NC_inv = BT // BC_inv
@@ -976,6 +981,7 @@ def _fwd_mega_kernel_native_segids(
       else:
         ht_ref[first_seg - 1, ...] = b_h_new.astype(ht_ref.dtype)[:, None, :, :]
     if STORE_RESIDUALS:
+      assert A_inv is not None
       if RESIDUAL_CHUNK_LAYOUT:
         Aqk_ref[:, 0, 0] = Aqk.astype(Aqk_ref.dtype)
         Akk_ref[:, 0, 0] = A_inv.astype(Akk_ref.dtype)
@@ -1042,6 +1048,7 @@ def _fwd_mega_kernel_native_segids(
         else:
           scratch_ref[...] = _read_h0(first_seg)
 
+    h0_B_copy = None
     if HAS_H0 and MANUAL_H0_DMA and OVERLAP_H0_DMA:
       h_start = pl.program_id(0) * MB
       h0_B_copy = pltpu.make_async_copy(
@@ -1159,6 +1166,7 @@ def _fwd_mega_kernel_native_segids(
       if i_sc == 0:
         k_eng_prefix = k_eng_current
       else:
+        assert k_eng_prefix is not None and prev_gn is not None
         ref_decay = jnp.exp2(gn - prev_gn)
         k_eng_prefix = jnp.concatenate(
             [k_eng_prefix * ref_decay, k_eng_current],
@@ -1211,6 +1219,7 @@ def _fwd_mega_kernel_native_segids(
         a, b, (((2,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32
     )
 
+    A_inv = None
     if USE_NEUMANN:
       BC_inv = INV_BC
       NC_inv = BT // BC_inv
@@ -1291,6 +1300,7 @@ def _fwd_mega_kernel_native_segids(
     if HAS_H0:
       if MANUAL_H0_DMA:
         if OVERLAP_H0_DMA:
+          assert h0_B_copy is not None
           h0_B_copy.wait()
         else:
           h_start = pl.program_id(0) * MB
@@ -1415,6 +1425,7 @@ def _fwd_mega_kernel_native_segids(
         precision=jax.lax.Precision.HIGHEST,
         preferred_element_type=jnp.float32,
     )
+    ht_A_copy = None
     if STORE_FINAL_STATE:
       if MANUAL_HT_DMA:
         final_state_dma_ref[...] = h_A_new
@@ -1448,12 +1459,14 @@ def _fwd_mega_kernel_native_segids(
     )
     scratch_ref[...] = h_B_new
     if STORE_FINAL_STATE and MANUAL_HT_DMA and OVERLAP_HT_DMA:
+      assert ht_A_copy is not None
       ht_A_copy.wait()
     if STORE_FINAL_STATE:
       if not MANUAL_HT_DMA:
         ht_ref[last_seg - 1, ...] = h_B_new.astype(ht_ref.dtype)[:, None, :, :]
 
     if STORE_RESIDUALS:
+      assert A_inv is not None
       if RESIDUAL_CHUNK_LAYOUT:
         Aqk_ref[:, 0, 0] = Aqk.astype(Aqk_ref.dtype)
         Akk_ref[:, 0, 0] = A_inv.astype(Akk_ref.dtype)
@@ -1589,6 +1602,7 @@ def _chunk_kda_fwd_native_segids_impl(
   original_T = T
   original_segment_ids = segment_ids
   aligned_cu = None
+  raw_cu = None
   if segment_local:
     segment_labels = jnp.arange(1, N_max + 1, dtype=jnp.int32)
     raw_lens_from_ids = jnp.sum(
@@ -1701,6 +1715,7 @@ def _chunk_kda_fwd_native_segids_impl(
   seg_last_padded = jnp.pad(seg_last, ((0, 0), (0, NT_meta_PAD - NT_meta)))
   max_segment_chunks = None
   if segment_local:
+    assert aligned_cu is not None and raw_cu is not None
     aligned_lens = jnp.diff(aligned_cu, axis=-1)
     raw_lens = jnp.diff(raw_cu, axis=-1)
     segment_starts = aligned_cu[:, :-1] // BT
@@ -1824,7 +1839,7 @@ def _chunk_kda_fwd_native_segids_impl(
   else:
     A_scale_in = jnp.zeros((H, 1, 1, 1), dtype=jnp.float32)
 
-  if use_gate_in_kernel and dt_bias is not None:
+  if use_gate_in_kernel and dt_bias is not None and A_log is not None:
     H_A = A_log.shape[0]
     n_rep = H // H_A
     db_2d = dt_bias.reshape(-1)[: H_A * K].reshape(H_A, K).astype(jnp.float32)
@@ -2053,11 +2068,11 @@ def _chunk_kda_fwd_native_segids_impl(
   else:
     aqk_shape = akk_shape = g_cumsum_shape = chunk_h_shape = None
 
-  grid = (
-      (H // MB, B, N_max, max_segment_chunks)
-      if segment_local
-      else (H // MB, B, NT)
-  )
+  if segment_local:
+    assert max_segment_chunks is not None
+    grid = (H // MB, B, N_max, max_segment_chunks)
+  else:
+    grid = (H // MB, B, NT)
   if packed_metadata:
     native_kernel = _fwd_mega_kernel_native_segids_packed
     scalar_prefetch_count = 1

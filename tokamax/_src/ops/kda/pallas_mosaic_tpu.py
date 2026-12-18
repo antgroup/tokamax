@@ -14,6 +14,7 @@
 # ==============================================================================
 """Experimental Pallas/Mosaic TPU implementation of Kimi Delta Attention."""
 
+import contextlib
 import dataclasses
 from typing import Annotated, Any, ClassVar
 
@@ -90,6 +91,13 @@ class Config:
   instead of preparing both layouts. It requires fused forward.
   `packed_output=True` uses Pallas output compaction when its full head-group
   buffers fit VMEM; other shapes retain gather. It is independently opt-in.
+  `packed_backward=True` reads original packed V and unnormalized Q/K.
+  Normalized Q/K and scalar beta reuse aligned residuals.
+  `packed_gradients=True` compacts feature gradients after gate and
+  normalization backward; beta retains its existing gather.
+  `fuse_backward=True` also fuses the non-CP saved-state backward. Manual
+  state rematerialization is fused separately with `fuse_rematerialization=True`;
+  CP retains its existing backward path.
   `compact_forward=True` selects the original-token grid for supported non-CP
   BF16 saved-state profiles. The paired compact backward consumes its tape.
   `compact_sorted_segments=True` declares grouped labels and trailing padding,
@@ -117,6 +125,10 @@ class Config:
   # Static packed-input contract avoids allocating an interleaved-label fallback.
   compact_sorted_segments: bool = False
   single_kernel_fwd: bool | None = None
+  packed_backward: bool = False
+  packed_gradients: bool = False
+  fuse_backward: bool = False
+  fuse_rematerialization: bool = False
 
 
 def _resolve_safe_gate(
@@ -246,7 +258,15 @@ def _call_with_selective_checkpoint_vjp(
   ):
     raise NotImplementedError("This op does not support symbolic shapes.")
   ba = op_self.bind(*args, return_residuals=False, **kwargs)
-  if not (op_self.bypass_device_check or op.config_lib.cross_compile.value):
+  propagate_bypass = (
+      op_self.bypass_device_check or op.is_bypass_device_check_enabled()
+  )
+  bypass_ctx = (
+      op.bypass_device_check_context
+      if propagate_bypass
+      else contextlib.nullcontext
+  )
+  if not (propagate_bypass or op.config_lib.cross_compile.value):
     devices = op.infer_devices(ba) or {op.backend.get_default_device()}
     for device in devices:
       if not op_self.supported_on(device):
@@ -279,13 +299,17 @@ def _call_with_selective_checkpoint_vjp(
   def f(*arrs: jax.Array) -> base.Output:
     call_args, call_kwargs = unflatten_inputs(arrs)
     call_kwargs["return_residuals"] = False
-    with op._tokamax_metadata(_metadata_json(call_args, call_kwargs)):  # pylint: disable=protected-access
+    # pylint: disable-next=protected-access
+    meta_ctx = op._tokamax_metadata(_metadata_json(call_args, call_kwargs))
+    with meta_ctx, bypass_ctx():
       return op_self._fwd(*call_args, config=config, **call_kwargs)[0]  # pylint: disable=protected-access
 
   def fwd(*arrs: jax.Array):
     call_args, call_kwargs = unflatten_inputs(arrs)
     call_kwargs["return_residuals"] = True
-    with op._tokamax_metadata(_metadata_json(call_args, call_kwargs)):  # pylint: disable=protected-access
+    # pylint: disable-next=protected-access
+    meta_ctx = op._tokamax_metadata(_metadata_json(call_args, call_kwargs))
+    with meta_ctx, bypass_ctx():
       out, res = op_self._fwd(*call_args, config=config, **call_kwargs)  # pylint: disable=protected-access
     return out, op.Residuals(call_args, call_kwargs, out, res)
 
@@ -293,9 +317,16 @@ def _call_with_selective_checkpoint_vjp(
     call_args = full_res.args
     call_kwargs = dict(full_res.kwargs)
     call_kwargs.pop("return_residuals", None)
-    grads = op_self.vjp(
-        full_res.residuals, full_res.out, dout, *call_args, **call_kwargs
-    )
+    if op_self.autotuning_cache_miss_fallback is not None:
+      fallback_ctx = op.config_lib.autotuning_cache_miss_fallback(
+          op_self.autotuning_cache_miss_fallback
+      )
+    else:
+      fallback_ctx = contextlib.nullcontext()
+    with fallback_ctx, bypass_ctx():
+      grads = op_self.vjp(
+          full_res.residuals, full_res.out, dout, *call_args, **call_kwargs
+      )
     grads_ba = ba.signature.bind_partial(**grads)
     in_args = ba.signature.bind_partial(*call_args, **call_kwargs).arguments
     for k_name, v_val in in_args.items():
@@ -991,6 +1022,8 @@ class PallasMosaicTpuKimiDeltaAttention(base.KimiDeltaAttention[Config, Any]):
       arguments = locals().copy()
       arguments.pop("self")
       arguments.pop("config")
+    else:
+      arguments = None
     if chunk_size is not None:
       _check_chunk_size_support(chunk_size, per_channel_gate=per_channel_gate)
     effective_chunk_size = (
@@ -1063,7 +1096,7 @@ class PallasMosaicTpuKimiDeltaAttention(base.KimiDeltaAttention[Config, Any]):
           max_num_segments=max_num_segments,
       )
 
-    if config.canonicalize_packed_inputs and segment_ids is not None:
+    if arguments is not None:
       return packing.invoke(self, config, arguments)
 
     use_packed_inputs = (
@@ -1100,7 +1133,13 @@ class PallasMosaicTpuKimiDeltaAttention(base.KimiDeltaAttention[Config, Any]):
         require_alignment=(
             _packing_order is not None
             or (
-                config.fuse_forward
+                (
+                    config.fuse_forward
+                    or config.fuse_backward
+                    or config.fuse_rematerialization
+                    or config.packed_gradients
+                    or config.packed_backward
+                )
                 and not config.two_pass_bf16
                 and not (
                     context_parallel_metadata is not None
@@ -1128,6 +1167,8 @@ class PallasMosaicTpuKimiDeltaAttention(base.KimiDeltaAttention[Config, Any]):
     if use_packed_inputs and prepared.cu_seqlens is not None:
       packed_q = prepared.packed_q if use_qk_l2norm else query
       packed_k = prepared.packed_k if use_qk_l2norm else key
+      if packed_q is None or packed_k is None:
+        raise ValueError("Packed forward requires normalized q and k arrays.")
       packed_inputs = (packed_q, packed_k, value, gate, beta)
 
     inverse_order = None if _packing_order is None else _packing_order[1]
@@ -1304,8 +1345,10 @@ class PallasMosaicTpuKimiDeltaAttentionVjp(
       if segment_ids is not None:
         gradients["segment_ids"] = jnp.zeros_like(segment_ids)
       return gradients, None
-    del out, query, key, value, gate, beta
-    del output_final_state, return_residuals, use_conv1d_in_kernel
+    # Normalized Q/K reuse the aligned residuals; other feature inputs may
+    # still use original packed windows.
+    del out, gate, output_final_state, return_residuals
+    del use_conv1d_in_kernel
     del residual_checkpoint_name, chunk_size
     effective_chunk_size = residuals.chunk_size
     effective_two_pass = (
@@ -1328,6 +1371,25 @@ class PallasMosaicTpuKimiDeltaAttentionVjp(
     # state means backward can use the saved-state path; otherwise it must
     # rematerialize the forward state recurrence.
     use_saved_state = residuals.h is not None
+
+    packed_inputs = None
+    if (
+        config.packed_backward
+        and residuals.token_order is None
+        and config.fuse_backward
+        and (use_saved_state or config.fuse_rematerialization)
+        and residuals.cu_seqlens is not None
+        and not (
+            context_parallel_metadata is not None
+            and context_parallel_metadata.is_cp_enabled
+        )
+        and query.shape[-1] % 128 == 0
+        and value.shape[-1] % 128 == 0
+    ):
+      # Unit Q/K already exist in aligned residuals; avoid normalization replay.
+      packed_q = None if use_qk_l2norm else query
+      packed_k = None if use_qk_l2norm else key
+      packed_inputs = (packed_q, packed_k, value, beta)
 
     (
         dq,
@@ -1357,6 +1419,10 @@ class PallasMosaicTpuKimiDeltaAttentionVjp(
         initial_state is not None,
         residuals,
         dout,
+        fuse_backward=config.fuse_backward,
+        fuse_rematerialization=config.fuse_rematerialization,
+        packed_inputs=packed_inputs,
+        packed_gradients=config.packed_gradients,
         per_channel_gate=per_channel_gate,
         mini_batch=config.mini_batch,
         two_pass_bf16=effective_two_pass,

@@ -29,9 +29,9 @@ from tokamax._src.ops.experimental.routing_moe.common import out_format as out_f
 from tokamax._src.ops.experimental.routing_moe.common import spec
 from tokamax._src.ops.experimental.routing_moe.gmm import config as gmm_config
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
-from tokamax._src.ops.experimental.routing_moe.gmm import memory_ref
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.gmm import spec as gmm_spec_lib
+from tokamax._src.ops.experimental.routing_moe.gmm.memory import sram_io
 
 
 def _tpu_info() -> extended_tpu_info.ExtendedTpuInfo:
@@ -42,8 +42,10 @@ def _make_config(
     num_tokens: int,
     custom_plan: gmm_plan.RoutingGmmPlan | None = None,
     *,
+    x_dtype: jax.typing.DTypeLike = jnp.bfloat16,
     out_format: out_format_lib.ActivationFormat | None = None,
     size_ep: int = 1,
+    size_k: int = 2560,
     size_n: int = 1280,
     quantize_w: bool = True,
     w_q_block_size: int | None = None,
@@ -51,26 +53,32 @@ def _make_config(
     with_w2: bool = False,
     routed: bool = True,
     top_k: int = 10,
+    e4m3_scale: bool = False,
 ) -> gmm_config.RoutingGmmConfig:
   """Builds a RoutingGmmConfig for a 512-expert, top-`top_k` MoE layer."""
-  num_experts, ep_size, size_k = 512, 4, 2560
+  num_experts, ep_size = 512, 4
   w_q_block_size = w_q_block_size if w_q_block_size is not None else size_k
+  resolved_x_dtype = jnp.dtype(x_dtype)
   x = spec.ActivationSpec(
       row_size=num_tokens,
       col_size=size_k,
-      dtype=jnp.dtype(jnp.bfloat16),
+      dtype=resolved_x_dtype,
       quant=None,
   )
   w_quant = None
+  w_dtype = jnp.dtype(jnp.float8_e4m3fn) if quantize_w else resolved_x_dtype
   if quantize_w:
-    w_quant = spec.SubchannelQuantSpec(
-        block_size=w_q_block_size, is_replicated_scale=False
+    quant_cls = (
+        spec.E4m3SubchannelQuantSpec if e4m3_scale else spec.SubchannelQuantSpec
     )
+    w_quant = quant_cls(block_size=w_q_block_size, is_replicated_scale=False)
+    if e4m3_scale:
+      w_dtype = jnp.dtype(jnp.float4_e2m1fn)
   w = spec.WeightSpec(
       group_size=num_experts // ep_size,
       in_size=size_k,
       out_size=size_n,
-      dtype=jnp.dtype(jnp.float8_e4m3fn if quantize_w else jnp.bfloat16),
+      dtype=w_dtype,
       quant=w_quant,
       has_bias=False,
       fused_gate_up=fuse_act is not None,
@@ -82,7 +90,7 @@ def _make_config(
         group_size=num_experts // ep_size,
         in_size=size_n // 2,
         out_size=size_k,
-        dtype=jnp.dtype(jnp.float8_e4m3fn if quantize_w else jnp.bfloat16),
+        dtype=w_dtype,
         quant=w_quant,
         has_bias=False,
         fused_gate_up=False,
@@ -93,7 +101,7 @@ def _make_config(
     gather = spec.RoutingSpec(num_indices=routed_rows, remote_axis=None)
     scatter = spec.RoutingSpec(
         num_indices=routed_rows,
-        remote_axis=None if size_ep == 1 else "ep",
+        remote_axis=None if size_ep == 1 else ("ep",),
     )
   resolved_out_format = out_format_lib.ResolvedActivationFormat.create(
       out_format,
@@ -177,15 +185,24 @@ class OutSpecAndValidationTest(parameterized.TestCase):
     self.assertEqual(cfg.compute.matmul_mode, expected)
 
   def test_default_out_format_uses_input_dtype_and_unquantized(self):
-    out_spec = _make_config(8).out.spec
+    cfg = _make_config(8)
+    self.assertFalse(cfg.defer_out_to_stash)
     self.assertEqual(
-        out_spec,
+        cfg.out.spec,
         spec.ActivationSpec(
             row_size=80,
             col_size=1280,
             dtype=jnp.dtype(jnp.bfloat16),
             quant=None,
         ),
+    )
+
+  def test_quantized_out_enables_defer_out_to_stash(self):
+    fmt = out_format_lib.ActivationFormat(
+        dtype=jnp.float8_e4m3fn, quant=out_format_lib.auto_quant
+    )
+    self.assertTrue(
+        _make_config(8, out_format=fmt, size_n=1024).defer_out_to_stash
     )
 
   def test_remote_scatter_divides_out_rows_by_size_ep(self):
@@ -301,6 +318,31 @@ class OutSpecAndValidationTest(parameterized.TestCase):
     with self.assertRaisesRegex(NotImplementedError, expected_regex):
       _make_config(8, custom_plan, out_format=fmt, size_n=1024)
 
+  def test_unquantized_f32_default_plan_promotes_acc_dtype_to_f32(self):
+    cfg = _make_config(8, x_dtype=jnp.float32, quantize_w=False)
+    self.assertEqual(cfg.out.spec.dtype, jnp.dtype(jnp.float32))
+    self.assertEqual(cfg.plan.acc_dtype, jnp.dtype(jnp.float32))
+
+  def test_acc_dtype_narrower_than_unquantized_out_raises(self):
+    with self.assertRaisesRegex(
+        ValueError,
+        r"acc_dtype \(bfloat16\) must not be narrower than output dtype"
+        r" \(float32\)",
+    ):
+      _make_config(
+          8,
+          gmm_plan.RoutingGmmPlan(acc_dtype=jnp.bfloat16),
+          x_dtype=jnp.float32,
+          quantize_w=False,
+      )
+
+  def test_unsupported_unquantized_out_dtype_raises(self):
+    with self.assertRaisesRegex(
+        NotImplementedError,
+        "Unquantized output dtype must be bfloat16 or float32",
+    ):
+      _make_config(8, x_dtype=jnp.float16, quantize_w=False)
+
   @parameterized.named_parameters(
       dict(
           testcase_name="untiled_fused",
@@ -357,6 +399,26 @@ class OutSpecAndValidationTest(parameterized.TestCase):
         with_w2=with_w2,
     )
     self.assertEqual(cfg.contiguous_fused_w, expected)
+
+  def test_explicit_tile_k2_must_hold_whole_e4m3_scale_words(self):
+    def make(tile_k2: int) -> gmm_config.RoutingGmmConfig:
+      # k2 = 1024 has 16 blocks of 64 rows, packed 4 per 32-bit word.
+      return _make_config(
+          8,
+          gmm_plan.RoutingGmmPlan(tile_k2=tile_k2, fuse_up_and_down=True),
+          size_n=2048,
+          w_q_block_size=64,
+          fuse_act="silu",
+          with_w2=True,
+          e4m3_scale=True,
+      )
+
+    self.assertEqual(make(256).plan.tile_k2, 256)
+    # 128 / 64 = 2 blocks per slice, not a multiple of 4.
+    with self.assertRaisesRegex(
+        ValueError, r"tile_k2 \(128\) holds 2 .* multiple of 4"
+    ):
+      make(128)
 
   def _block_scaled_fixture(self):
     if not block_scaled.is_available():
@@ -558,11 +620,15 @@ class OutSpecAndValidationTest(parameterized.TestCase):
     gmm_spec, resolved_fmt, plan_8t, tpu_8t = self._block_scaled_fixture()
     unaligned_k_spec = dataclasses.replace(
         gmm_spec,
-        x=dataclasses.replace(gmm_spec.x, col_size=128),
-        w=dataclasses.replace(gmm_spec.w, in_size=128),
+        x=dataclasses.replace(gmm_spec.x, col_size=192),
+        w=dataclasses.replace(
+            gmm_spec.w,
+            in_size=192,
+            quant=spec.BlockScaledQuantSpec(scale_rows=64),
+        ),
     )
-    unaligned_k_plan = dataclasses.replace(plan_8t, tile_k=128)
-    with self.assertRaisesRegex(ValueError, "tile_k .* compact chunk width"):
+    unaligned_k_plan = dataclasses.replace(plan_8t, tile_k=192)
+    with self.assertRaisesRegex(ValueError, "tile_k .* multiple of 128"):
       gmm_config.RoutingGmmConfig.create(
           spec=unaligned_k_spec,
           out_format=resolved_fmt,
@@ -729,8 +795,8 @@ class OutSpecAndValidationTest(parameterized.TestCase):
     cfg = gmm_config.RoutingGmmConfig.create(
         spec=cur_spec, out_format=resolved_fmt, plan=cur_plan, tpu_info=tpu_8t
     )
-    index_maps = memory_ref.PipelineIndexMaps(cast(Any, None), cfg)
-    block_specs = memory_ref.PipelineBlockSpecs(cfg, index_maps)
+    index_maps = sram_io.PipelineIndexMaps(cast(Any, None), cfg)
+    block_specs = sram_io.PipelineBlockSpecs(cfg, index_maps)
     scale_spec = block_specs.get_scale_spec(w_spec, tile_k=in_size, tile_n=256)
     weight_spec = block_specs.get_weight_spec(tile_k=in_size, tile_n=256)
     self.assertEqual(scale_spec.block_shape, (None, scale_rows, 256))
@@ -751,8 +817,8 @@ class OutSpecAndValidationTest(parameterized.TestCase):
     cfg = gmm_config.RoutingGmmConfig.create(
         spec=cur_spec, out_format=resolved_fmt, plan=cur_plan, tpu_info=tpu_8t
     )
-    index_maps = memory_ref.PipelineIndexMaps(cast(Any, None), cfg)
-    block_specs = memory_ref.PipelineBlockSpecs(cfg, index_maps)
+    index_maps = sram_io.PipelineIndexMaps(cast(Any, None), cfg)
+    block_specs = sram_io.PipelineBlockSpecs(cfg, index_maps)
     with self.assertRaises(ValueError):
       block_specs.get_scale_spec(w_spec, tile_k=1, tile_n=256)
     with self.assertRaisesRegex(NotImplementedError, "sub-K tiling"):
@@ -1272,6 +1338,52 @@ class PrequantizedXConfigTest(parameterized.TestCase):
       self.assertEqual(
           int8_cfg.compute.matmul_mode, gmm_config.MatmulMode.QUANTIZED
       )
+
+  def test_remote_scatter_sem_shift(self):
+    remote_cfg = _make_config(16, size_ep=8)
+    self.assertEqual(remote_cfg.remote_sem_shift, 31 - (8).bit_length())
+
+  def test_remote_scatter_sem_overflow_raises(self):
+    # size_ep=4 leaves 28 bits for received rows; row_size = 1 << 28 overflows.
+    with self.assertRaisesRegex(ValueError, "Remote scatter semaphore"):
+      _make_config(num_tokens=1 << 27, top_k=8, size_ep=4)
+
+  def test_padded_compact_128_aligned_dims(self):
+    cfg = _make_config(8, size_k=128, size_n=128)
+    self.assertEqual(cfg.x.spec.col_size, 128)
+    self.assertEqual(cfg.x.spec.padded_col_size, 256)
+    self.assertEqual(cfg.x.spec.logical_compact_shape, (8, 1, 2, 128))
+    self.assertEqual(cfg.x.spec.physical_compact_shape, (8, 1, 2, 128))
+    self.assertEqual(cfg.x.spec.large_shape, (8, 128))
+    self.assertEqual(cfg.out.spec.col_size, 128)
+    self.assertEqual(cfg.out.spec.padded_col_size, 256)
+    self.assertEqual(cfg.out.spec.physical_compact_shape, (80, 1, 2, 128))
+    self.assertEqual(cfg.plan.tile_k, 128)
+    self.assertEqual(cfg.plan.tile_n, 128)
+
+    cfg_384 = _make_config(8, size_k=384, size_n=384)
+    self.assertEqual(cfg_384.x.spec.padded_col_size, 512)
+    self.assertEqual(cfg_384.x.spec.physical_compact_shape, (8, 2, 2, 128))
+    self.assertEqual(cfg_384.out.spec.physical_compact_shape, (80, 2, 2, 128))
+
+    quant_spec = spec.ActivationSpec(
+        row_size=8,
+        col_size=128,
+        dtype=jnp.dtype(jnp.float8_e4m3fn),
+        quant=spec.SubchannelQuantSpec(
+            block_size=128, is_replicated_scale=False
+        ),
+    )
+    self.assertEqual(quant_spec.padded_col_size, 512)
+    self.assertEqual(quant_spec.num_logical_chunks, 1)
+    self.assertEqual(quant_spec.num_scale_chunks, 1)
+    self.assertEqual(quant_spec.physical_compact_shape, (8, 2, 4, 128))
+
+    # Multi-tile N must still align to compact chunk width.
+    with self.assertRaisesRegex(ValueError, "compact chunk width"):
+      _make_config(8, gmm_plan.RoutingGmmPlan(tile_n=128), size_n=384)
+    with self.assertRaisesRegex(ValueError, "multiple of 128"):
+      _make_config(8, size_n=192)
 
 
 if __name__ == "__main__":

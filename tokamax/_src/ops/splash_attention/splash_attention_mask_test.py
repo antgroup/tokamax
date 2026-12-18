@@ -18,6 +18,7 @@ import sys
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+import jax.numpy as jnp
 import numpy as np
 from tokamax._src.ops.splash_attention import splash_attention_mask as mask_lib
 from tokamax._src.ops.splash_attention import splash_attention_mask_info as mask_info_lib
@@ -27,6 +28,11 @@ from tokamax._src.ops.splash_attention import splash_attention_test_utils as tes
 jax.config.parse_flags_with_absl()
 
 # pylint: disable=line-too-long
+
+
+def _num_active(info: mask_info_lib.MaskInfo) -> int:
+  assert info.num_active_blocks is not None
+  return int(info.num_active_blocks[0])
 
 
 def _make_lazy_causal_mask(*args, **kwargs):
@@ -1762,6 +1768,92 @@ class SplashAttentionMaskInfoTest(test_utils.SplashAttentionTestCase):
             mask_info_lib.dkv_q_blocks_are_contiguous(info, blocks), expected
         )
 
+  def test_static_mask_omits_empty_kv_rows_in_dkv(self):
+    mask_np = np.zeros((512, 1024), dtype=bool)
+    mask_np[:, :384] = True
+    mask = mask_lib.NumpyMask(mask_np)
+    # Default `omit_empty_dkv_rows=False` visits every KV row.
+    legacy, _ = mask_info_lib.process_mask_dkv(
+        mask, (128, 128), return_dynamic_grid=True
+    )
+    self.assertEqual(_num_active(legacy), 17)
+    self.assertCountEqual(set(np.asarray(legacy.active_rows)[:17]), range(8))
+    z, p = np.zeros((2, 4), np.int32), np.full((2, 4), -1, np.int32)
+    # pylint: disable=protected-access
+    rows0, *_, n0 = mask_info_lib._generate_shard_metadata(z, p, True, True)
+    # pylint: enable=protected-access
+    assert rows0 is not None
+    self.assertEqual((n0, set(rows0.tolist())), (4, set(range(4))))
+    dkv_info, _ = mask_info_lib.process_mask_dkv(
+        mask, (128, 128), return_dynamic_grid=True, omit_empty_dkv_rows=True
+    )
+    n = _num_active(dkv_info)
+    self.assertEqual(n, 12)
+    self.assertCountEqual(set(np.asarray(dkv_info.active_rows)[:n]), {0, 1, 2})
+    self.assertTrue(np.all(np.asarray(dkv_info.block_mask)[:n] > 0))
+    # 2 of 4 KV rows active: 1 empty row is padded for 3-row DMA spacing.
+    mask_m2 = mask_lib.NumpyMask(
+        np.pad(np.ones((512, 256), bool), ((0, 0), (0, 256)))
+    )
+    dkv_m2, _ = mask_info_lib.process_mask_dkv(
+        mask_m2, (128, 128), return_dynamic_grid=True, omit_empty_dkv_rows=True
+    )
+    self.assertEqual(_num_active(dkv_m2), 2 * 4 + 1)
+
+  def test_dynamic_mask_omits_empty_kv_rows_in_dkv(self):
+    dyn_dkv = mask_info_lib.process_dynamic_mask_dkv
+    mask_np = np.zeros((256, 1024), dtype=bool)
+    for kv_blk in (1, 3, 5):
+      mask_np[:, kv_blk * 128 : (kv_blk + 1) * 128] = True
+    legacy = dyn_dkv(jnp.asarray(mask_np), (128, 128))
+    self.assertEqual(_num_active(legacy), 11)
+    self.assertCountEqual(set(np.asarray(legacy.active_rows)[:11]), range(8))
+    z1 = jnp.zeros((256, 128), dtype=bool)
+    self.assertEqual(_num_active(dyn_dkv(z1, (128, 128))), 1)
+    dkv_info = dyn_dkv(
+        jnp.asarray(mask_np), (128, 128), omit_empty_dkv_rows=True
+    )
+    n = _num_active(dkv_info)
+    self.assertEqual(n, 6)
+    rows = np.asarray(dkv_info.active_rows)[:n]
+    cols = np.asarray(dkv_info.active_cols)[:n]
+    np.testing.assert_array_equal(rows, [1, 1, 3, 3, 5, 5])
+    np.testing.assert_array_equal(cols, [0, 1, 0, 1, 0, 1])
+    m4 = jnp.zeros((256, 512), dtype=bool).at[:, :128].set(True)
+    dkv_1of4 = dyn_dkv(m4, (128, 128), omit_empty_dkv_rows=True)
+    self.assertEqual(_num_active(dkv_1of4), 4)
+    self.assertCountEqual(set(np.asarray(dkv_1of4.active_rows)[:4]), {0, 1, 2})
+    m2 = jnp.zeros((256, 256), dtype=bool).at[:, :128].set(True)
+    dkv_2blk = dyn_dkv(m2, (128, 128), omit_empty_dkv_rows=True)
+    self.assertEqual(_num_active(dkv_2blk), 2)
+    np.testing.assert_array_equal(np.asarray(dkv_2blk.active_rows)[:2], [0, 0])
+    dkv_1blk = dyn_dkv(z1, (128, 128), omit_empty_dkv_rows=True)
+    self.assertEqual(_num_active(dkv_1blk), 0)
+
+  def test_dkv_q_blocks_are_contiguous_with_empty_kv_rows(self):
+    mask_np = np.zeros((256, 1024), dtype=bool)
+    mask_np[:128, :256] = True
+    mask_np[128:256, 256:384] = True
+    mask = mask_lib.NumpyMask(mask_np)
+    dkv_info, _ = mask_info_lib.process_mask_dkv(
+        mask, (128, 128), return_dynamic_grid=True, omit_empty_dkv_rows=True
+    )
+    self.assertTrue(mask_info_lib.dkv_q_blocks_are_contiguous(dkv_info, 2))
+    self.assertTrue(mask_info_lib.dkv_has_unvisited_kv_rows(dkv_info, 8))
+
+  def test_zero_unvisited_kv_rows_with_int8_active_rows(self):
+    mask_np = np.zeros((128, 258 * 128), dtype=bool)
+    mask_np[:, :128] = True
+    mask = mask_lib.NumpyMask(mask_np)
+    dkv_info, _ = mask_info_lib.process_mask_dkv(
+        mask, (128, 128), return_dynamic_grid=True, omit_empty_dkv_rows=True
+    )
+    self.assertEqual(np.asarray(dkv_info.active_rows).dtype, np.int8)
+    dk = jnp.ones((2, 258 * 128, 4), jnp.float32)
+    (out,) = mask_info_lib.zero_unvisited_dkv_rows(dkv_info, 258, 128, dk)
+    np.testing.assert_array_equal(out[:, : 3 * 128], 1.0)
+    np.testing.assert_array_equal(out[:, 3 * 128 :], 0.0)
+
   @parameterized.named_parameters(
       dict(
           testcase_name="causal_offset_neg",
@@ -1858,13 +1950,13 @@ class SplashAttentionMaskInfoTest(test_utils.SplashAttentionTestCase):
                 kv_seq_shards=shards,
                 return_dynamic_grid=return_dynamic_grid,
             )
-            lazy_info, _ = mask_info_lib.process_mask(
+            lazy_info, mask_fn = mask_info_lib.process_mask(
                 lazy_mask, block_shape, **kwargs
             )
             dense_info, _ = mask_info_lib.process_mask(
                 dense_mask, block_shape, **kwargs
             )
-            lazy_dkv, _ = mask_info_lib.process_mask_dkv(
+            lazy_dkv, mask_fn_dkv = mask_info_lib.process_mask_dkv(
                 lazy_mask, block_shape, **kwargs
             )
             dense_dkv, _ = mask_info_lib.process_mask_dkv(
@@ -1875,13 +1967,14 @@ class SplashAttentionMaskInfoTest(test_utils.SplashAttentionTestCase):
               self._assert_mask_info_match(lazy_info, dense_info)
               self._assert_mask_info_match(lazy_dkv, dense_dkv)
             else:
-              self._assert_array_equal(
-                  lazy_info.q_sequence, lazy_mask.q_sequence
-              )
-              for actual, expected in (
-                  (lazy_info, dense_info),
-                  (lazy_dkv, dense_dkv),
+              for actual, expected, fn in (
+                  (lazy_info, dense_info, mask_fn),
+                  (lazy_dkv, dense_dkv, mask_fn_dkv),
               ):
+                self._assert_array_equal(
+                    actual.q_sequence,
+                    None if fn is None else lazy_mask.q_sequence,
+                )
                 self.assertIsNone(actual.mask_next)
                 self.assertIsNone(actual.partial_mask_blocks)
                 self._assert_array_equal(actual.block_mask, expected.block_mask)
@@ -1928,6 +2021,121 @@ class SplashAttentionMaskInfoTest(test_utils.SplashAttentionTestCase):
           self._assert_array_equal(
               lazy_info.num_active_blocks, dense_info.num_active_blocks
           )
+
+  def test_stacked_gqa_mask_and_mask_info(self):
+    full = mask_lib.make_stacked_gqa_mask(mask_lib.FullMask((64, 64)))
+    self.assertIsInstance(full, mask_lib.FullMask)
+    self.assertEqual(full.shape, (128, 64))
+
+    with self.assertRaisesRegex(ValueError, "positive"):
+      mask_lib.make_stacked_gqa_mask(
+          mask_lib.CausalMask((64, 64)), group_size=0
+      )
+    with self.assertRaisesRegex(NotImplementedError, "fold_q_seq_heads"):
+      mask_lib.make_stacked_gqa_mask(
+          mask_lib.NumpyMask(np.ones((64, 64), dtype=np.bool_))
+      )
+
+    for shard_count in (1, 2):
+      perm_local = mask_lib.LocalMask((64, 64), window_size=(15, 0), offset=2)
+      perm_local.q_sequence = (
+          np.arange(64, dtype=np.int32).reshape(4, 16).T.ravel()
+      )
+      bases = (
+          ("causal", mask_lib.CausalMask((64, 64), offset=4), True),
+          (
+              "local",
+              mask_lib.LocalMask((64, 64), window_size=(15, 0), offset=2),
+              True,
+          ),
+          (
+              "chunked",
+              mask_lib.ChunkedCausalMask((64, 64), chunk_size=32),
+              True,
+          ),
+          ("local_permuted_q", perm_local, True),
+          (
+              "logical_and",
+              mask_lib.CausalMask((64, 64))
+              & mask_lib.LocalMask((64, 64), window_size=(16, 16), offset=0),
+              False,
+          ),
+          (
+              "logical_or",
+              mask_lib.CausalMask((64, 64), offset=-16)
+              | mask_lib.LocalMask((64, 64), window_size=(8, 0), offset=0),
+              False,
+          ),
+      )
+      for name, base_mask, expect_computable in bases:
+        with self.subTest(name=name, shard_count=shard_count):
+          stacked = mask_lib.make_stacked_gqa_mask(
+              base_mask, group_size=2, shard_count=shard_count
+          )
+          stacked_dup = mask_lib.make_stacked_gqa_mask(
+              base_mask, group_size=2, shard_count=shard_count
+          )
+          self.assertEqual(stacked, stacked_dup)
+          self.assertEqual(hash(stacked), hash(stacked_dup))
+          self.assertEqual(stacked.shape, (128, 64))
+          expected_dense = np.repeat(base_mask[:, :], 2, axis=0)
+          self._assert_array_equal(stacked[:, :], expected_dense)
+
+          dense_mask = mask_lib.NumpyMask(expected_dense)
+          block_shape = (16, 16)
+          lazy_info, mask_fn = mask_info_lib.process_mask(
+              stacked, block_shape, q_seq_shards=shard_count
+          )
+          dense_info, _ = mask_info_lib.process_mask(
+              dense_mask, block_shape, q_seq_shards=shard_count
+          )
+          lazy_dkv, mask_fn_dkv = mask_info_lib.process_mask_dkv(
+              stacked, block_shape, q_seq_shards=shard_count
+          )
+          dense_dkv, _ = mask_info_lib.process_mask_dkv(
+              dense_mask, block_shape, q_seq_shards=shard_count
+          )
+          if expect_computable:
+            self.assertIsNotNone(mask_fn)
+            self.assertIsNotNone(mask_fn_dkv)
+          for actual, expected in (
+              (lazy_info, dense_info),
+              (lazy_dkv, dense_dkv),
+          ):
+            if expect_computable:
+              self.assertIsNone(actual.mask_next)
+              self.assertIsNone(actual.partial_mask_blocks)
+            else:
+              self._assert_array_equal(actual.mask_next, expected.mask_next)
+              self._assert_array_equal(
+                  actual.partial_mask_blocks, expected.partial_mask_blocks
+              )
+            self._assert_array_equal(actual.block_mask, expected.block_mask)
+            self._assert_array_equal(actual.active_rows, expected.active_rows)
+            self._assert_array_equal(actual.active_cols, expected.active_cols)
+            self._assert_array_equal(
+                actual.num_active_blocks, expected.num_active_blocks
+            )
+
+  def test_full_coverage_local_mask_clears_q_sequence(self):
+    local_full = mask_lib.LocalMask(
+        (128, 128), window_size=(128, 128), offset=0
+    )
+    stacked_full = mask_lib.make_stacked_gqa_mask(
+        local_full, group_size=2, shard_count=1
+    )
+    for mask_obj, block_shape in (
+        (local_full, (128, 128)),
+        (stacked_full, (256, 128)),
+    ):
+      for process_fn in (
+          mask_info_lib.process_mask,
+          mask_info_lib.process_mask_dkv,
+      ):
+        info, mask_fn = process_fn(mask_obj, block_shape, q_seq_shards=1)
+        self.assertIsNone(info.block_mask)
+        self.assertIsNone(info.q_sequence)
+        self.assertIsNone(mask_fn)
 
 
 if __name__ == "__main__":

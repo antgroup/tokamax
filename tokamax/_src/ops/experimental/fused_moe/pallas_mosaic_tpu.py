@@ -36,6 +36,15 @@ class Config:
   ragged_stride: int | None = None
   rhs_qb: int | None = None
   sharded_plan: bool = False
+  # How the routing glue around the kernel runs, one of
+  # host_lib.SLAB_SCATTER_MODES: "scatter" (TensorCore) or "sc" (SparseCore
+  # where supported, bit-identical output). None defers to the
+  # FUSED_EP_MOE_V2_SLAB_SCATTER environment variable, default "scatter".
+  slab_scatter: str | None = None
+  # Whether the small-t_local XLA combine path gathers arrival rows on
+  # SparseCore (when HBM4B SC is available). None defers to
+  # FUSED_EP_MOE_V2_SC_COMBINE_GATHER, default False.
+  sc_combine_gather: bool | None = None
 
 
 class PallasMosaicTpuFusedMoe(base.FusedMoe):
@@ -93,6 +102,8 @@ class PallasMosaicTpuFusedMoe(base.FusedMoe):
         rhs_qb=config.rhs_qb,
         act_fn=act_fn,
         sharded_plan=config.sharded_plan,
+        slab_scatter=config.slab_scatter,
+        sc_combine_gather=config.sc_combine_gather,
     ), None
 
   @override

@@ -112,8 +112,8 @@ table.ops-table code {
       <td><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/sparse_mla"><code>sparse_mla</code></a></td>
       <td>TPU</td>
       <td align="center" style="text-align: center;">✅</td>
-      <td align="center" style="text-align: center;"></td>
-      <td>Computes Sparse Multi-Head Latent Attention (SparseMLA) over selected top-k compressed KV entries (invoking <code>csa_gather</code> first to gather them) for DeepSeek-V4 inference.</td>
+      <td align="center" style="text-align: center;">✅</td>
+      <td>Computes Sparse Multi-Head Latent Attention (SparseMLA) over selected top-k compressed KV entries (invoking <code>csa_gather</code> first to gather them) for DeepSeek-V4 inference. For training, <code>sparse_mla_training</code> provides differentiable unpaged SparseMLA (Mosaic TPU forward/backward VJP + XLA fallback) supporting unified or split latent/RoPE queries and optional attention sinks.</td>
     </tr>
     <tr>
       <td><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/masked_dense_mla"><code>masked_dense_mla</code></a></td>
@@ -158,6 +158,13 @@ table.ops-table code {
       <td>Computes scaled dot-product attention with user-defined score modification and masking functions (<a href="https://pytorch.org/blog/flexattention/">FlexAttention</a>).</td>
     </tr>
     <tr>
+      <td colspan="2"><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/experimental/jagged_hstu"><code>jagged_hstu</code></a> (experimental)</td>
+      <td>TPU</td>
+      <td align="center" style="text-align: center;"></td>
+      <td align="center" style="text-align: center;">✅</td>
+      <td>Computes packed variable-length Hierarchical Sequential Transduction Unit (<a href="https://arxiv.org/abs/2402.17152">HSTU</a>) SiLU attention (<code>jagged_hstu_attention</code>) with causal and target masking for recommendation models.</td>
+    </tr>
+    <tr>
       <td colspan="2"><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/experimental/mla"><code>mla</code></a> (experimental)</td>
       <td>TPU</td>
       <td align="center" style="text-align: center;"></td>
@@ -187,7 +194,7 @@ table.ops-table code {
     </tr>
     <tr>
       <td colspan="2"><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/experimental/rwkv7"><code>rwkv7</code></a> (experimental)</td>
-      <td>TPU</td>
+      <td>GPU, TPU</td>
       <td align="center" style="text-align: center;">✅</td>
       <td align="center" style="text-align: center;">✅</td>
       <td>Diagonal-plus-low-rank (DPLR) state-transition linear attention with vector log-decay and in-context learning rate, implementing <a href="https://arxiv.org/abs/2503.14456">RWKV-7 "Goose" with Expressive Dynamic State Evolution</a>.</td>
@@ -198,6 +205,13 @@ table.ops-table code {
       <td align="center" style="text-align: center;">✅</td>
       <td align="center" style="text-align: center;">✅</td>
       <td>Two-stage bounded-slot linear attention with decoupled slot-axis and state-axis exponential decay, implementing <a href="https://arxiv.org/abs/2409.07146">Gated Slot Attention for Efficient Linear-Time Sequence Modeling</a>.</td>
+    </tr>
+    <tr>
+      <td colspan="2"><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/experimental/muir"><code>muir</code></a> (experimental)</td>
+      <td>TPU</td>
+      <td align="center" style="text-align: center;"></td>
+      <td align="center" style="text-align: center;">✅</td>
+      <td>Computes <a href="https://arxiv.org/abs/2611.08376">Muir</a> channel-wise gated delta-rule linear attention (<code>muir_attention</code>) via a VMEM-fused boundary-pivoted Pallas/Mosaic TPU kernel with optional fused <code>RMSNorm * SiLU</code> epilogue and backward rematerialization.</td>
     </tr>
   </tbody>
 </table>
@@ -310,7 +324,7 @@ table.ops-table code {
     </tr>
     <tr>
       <td><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/gated_linear_unit"><code>gated_linear_unit</code></a></td>
-      <td>GPU</td>
+      <td>GPU, TPU</td>
       <td align="center" style="text-align: center;"></td>
       <td align="center" style="text-align: center;">✅</td>
       <td>Computes a fused <a href="https://arxiv.org/abs/2002.05202">Gated Linear Unit</a> (e.g., SwiGLU, GeGLU) for Transformer feed-forward networks.</td>
@@ -335,6 +349,13 @@ table.ops-table code {
       <td align="center" style="text-align: center;"></td>
       <td align="center" style="text-align: center;">✅</td>
       <td>Performs FP8 matrix multiplication with fused dynamic activation quantization and weight scaling.</td>
+    </tr>
+    <tr>
+      <td><a href="https://github.com/openxla/tokamax/tree/main/tokamax/_src/ops/experimental/sorting"><code>sorting</code></a> (experimental)</td>
+      <td>TPU</td>
+      <td align="center" style="text-align: center;"></td>
+      <td align="center" style="text-align: center;">✅</td>
+      <td>Sorts arrays on TPU (forward pass uses in-VMEM transpose-planar and out-of-core HBM sample-sort Pallas kernels up to 10B+ elements; backward pass runs via XLA).</td>
     </tr>
   </tbody>
 </table>

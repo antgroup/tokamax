@@ -44,7 +44,8 @@ class OutputReducePlan:
   # fetched into its own buffer. Must be at least 2, since the kernel fetches
   # the next batch while it reduces the current one.
   num_input_buffers: int | None = None
-  # Accumulator dtype of the weighted sum across a token's top-k picks.
+  # Accumulator dtype of the weighted sum across a token's top-k picks:
+  # bfloat16 or float32.
   acc_dtype: jax.typing.DTypeLike | None = None
   vmem_limit_bytes: int | None = None
   # This field bounds the heuristic search and is omitted once resolved.
@@ -54,12 +55,8 @@ class OutputReducePlan:
 
 
 def vmem_bytes_per_token(
+    spec: spec_lib.OutputReduceSpec,
     *,
-    topk: int,
-    chunks: int,
-    hidden_size: int,
-    in_dtype: jnp.dtype,
-    out_dtype: jnp.dtype,
     acc_dtype: jnp.dtype,
     num_input_buffers: int,
     tpu_info: extended_tpu_info.ExtendedTpuInfo,
@@ -68,22 +65,25 @@ def vmem_bytes_per_token(
   # Counts the VMEM scratch buffers (see `Config.scratch_types`) plus an
   # allowance for what the compiler spills while a batch is unpacked.
   lanes = tpu_info.num_lanes
-  in_packing = layout_util.get_packing(in_dtype)
+  in_packing = layout_util.get_packing(spec.in_dtype)
   acc_packing = layout_util.get_packing(acc_dtype)
-  in_chunk_bytes = in_packing * lanes * in_dtype.itemsize
+  in_chunk_bytes = in_packing * lanes * spec.in_dtype.itemsize
   acc_chunk_bytes = acc_packing * lanes * acc_dtype.itemsize
+  acc_chunks = layout_util.to_compact_shape(
+      (1, spec.rows.padded_col_size), acc_dtype, lanes=lanes
+  )[1]
   stride = layout_util.to_bank_conflict_aware_stride(
-      hidden_size // (acc_packing * lanes),
+      acc_chunks,
       bank_size=tpu_info.num_vmem_banks,
       num_steps=tpu_info.num_sublanes,
   )
-  input_bytes = num_input_buffers * topk * chunks * in_chunk_bytes
-  out_bytes = num_input_buffers * hidden_size * out_dtype.itemsize
+  input_bytes = num_input_buffers * spec.topk * spec.chunks * in_chunk_bytes
+  out_bytes = num_input_buffers * spec.hidden_size * spec.out_dtype.itemsize
   relayout_bytes = stride * acc_chunk_bytes
   # The compiler spills part of the batch to VMEM while it unpacks
   # relayout_buffer into the output buffer. One more accumulator row per
   # token matches what AOT compiles measure; it is not an exact bound.
-  spill_bytes = hidden_size * acc_dtype.itemsize
+  spill_bytes = spec.hidden_size * acc_dtype.itemsize
   return input_bytes + out_bytes + relayout_bytes + spill_bytes
 
 
@@ -92,10 +92,8 @@ def _resolve_acc_dtype(plan: OutputReducePlan) -> jnp.dtype:
   if plan.acc_dtype is None:
     return jnp.dtype(jnp.bfloat16)
   acc_dtype = jnp.dtype(plan.acc_dtype)
-  if acc_dtype != jnp.bfloat16:
-    raise NotImplementedError(
-        f"Only bfloat16 acc_dtype is supported, got {acc_dtype}."
-    )
+  if acc_dtype not in (jnp.bfloat16.dtype, jnp.float32.dtype):
+    raise ValueError(f"acc_dtype must be bfloat16 or float32. Got {acc_dtype}.")
   return acc_dtype
 
 
@@ -172,11 +170,7 @@ def _resolve_batching(
   bytes_per_token = 0
   for num_input_buffers in buffer_candidates:
     bytes_per_token = vmem_bytes_per_token(
-        topk=spec.topk,
-        chunks=spec.chunks,
-        hidden_size=spec.hidden_size,
-        in_dtype=spec.in_dtype,
-        out_dtype=spec.out_dtype,
+        spec,
         acc_dtype=acc_dtype,
         num_input_buffers=num_input_buffers,
         tpu_info=tpu_info,

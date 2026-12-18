@@ -23,6 +23,8 @@ from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
 from tokamax._src.ops.experimental.routing_moe.common import layout_util
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_bitcast
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
 
 jax.config.parse_flags_with_absl()
@@ -36,18 +38,16 @@ def _random_bits(shape: tuple[int, ...], dtype: jnp.dtype) -> jax.Array:
   bits = np.random.default_rng(0).integers(
       0, np.iinfo(uint_dtype).max, size=shape, dtype=uint_dtype, endpoint=True
   )
-  return jax.lax.bitcast_convert_type(jnp.asarray(bits), dtype)
+  return helper_bitcast.bitcast(jnp.asarray(bits), dtype)
 
 
-def _as_bits(x: jax.Array) -> np.ndarray:
-  uint_dtype = layout_util.get_uint_dtype(x.dtype.itemsize)
-  return np.asarray(jax.lax.bitcast_convert_type(x, uint_dtype))
-
-
-def _store_and_load(x: jax.Array, stride: int) -> tuple[jax.Array, jax.Array]:
+def _store_and_load(
+    x: jax.Array, stride: int, *, out_dtype: jnp.dtype | None = None
+) -> tuple[jax.Array, jax.Array]:
   """Stores `x` in compact layout with `stride` chunks, then loads it back."""
   rows, cols = x.shape
-  packing = layout_util.get_packing(x.dtype)
+  target_dtype = x.dtype if out_dtype is None else out_dtype
+  packing = layout_util.get_packing(target_dtype)
 
   def _kernel(
       x_ref: hijax.TransformedRef,
@@ -61,8 +61,8 @@ def _store_and_load(x: jax.Array, stride: int) -> tuple[jax.Array, jax.Array]:
       _kernel,
       mesh=pltpu.TensorCoreMesh(axis_name="core", num_cores=1),
       out_type=(
-          pltpu.VMEM((rows, stride, packing, _LANES), x.dtype),
-          pltpu.VMEM((rows, cols), x.dtype),
+          pltpu.VMEM((rows, stride, packing, _LANES), target_dtype),
+          pltpu.VMEM((rows, cols), target_dtype),
       ),
   )(pltpu.with_memory_space_constraint(x, pltpu.VMEM))
 
@@ -91,9 +91,91 @@ class CompactLayoutTest(parameterized.TestCase):
     )
 
     # Element (r, (i * packing + p) * lanes + l) lives at compact[r, i, p, l].
-    expected = _as_bits(x).reshape(rows, blocks, packing, _LANES)
-    np.testing.assert_array_equal(_as_bits(compact)[:, :blocks], expected)
-    np.testing.assert_array_equal(_as_bits(large), _as_bits(x))
+    expected = np.asarray(x).reshape(rows, blocks, packing, _LANES)
+    helper_assert.assert_bit_exact(np.asarray(compact)[:, :blocks], expected)
+    helper_assert.assert_bit_exact(large, x)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="bf16_384", dtype=jnp.bfloat16, cols=384),
+      dict(testcase_name="fp8_128", dtype=jnp.float8_e4m3fn, cols=128),
+  )
+  def test_store_and_load_padded_compact_round_trips(
+      self, dtype: jax.typing.DTypeLike, cols: int
+  ):
+    dtype = jnp.dtype(dtype)
+    rows = 8
+    packing = layout_util.get_packing(dtype)
+    chunk_cols = packing * _LANES
+    blocks = (cols + chunk_cols - 1) // chunk_cols
+    x = _random_bits((rows, cols), dtype)
+
+    compact, large = jax.jit(_store_and_load, static_argnums=1)(x, blocks + 1)
+
+    pad_cols = blocks * chunk_cols - cols
+    padded = np.pad(np.asarray(x), ((0, 0), (0, pad_cols)))
+    expected = padded.reshape(rows, blocks, packing, _LANES)
+    helper_assert.assert_bit_exact(np.asarray(compact)[:, :blocks], expected)
+    helper_assert.assert_bit_exact(large, x)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="rows8_exact", rows=8, cols=512),
+      dict(testcase_name="rows16_padded", rows=16, cols=384),
+  )
+  def test_store_f32_to_bf16_matches_cast(self, rows: int, cols: int):
+    x = jax.random.normal(jax.random.key(0), (rows, cols), jnp.float32)
+    dst_dtype = jnp.dtype(jnp.bfloat16)
+    packing = layout_util.get_packing(dst_dtype)
+    chunk_cols = packing * _LANES
+    blocks = (cols + chunk_cols - 1) // chunk_cols
+
+    compact, large = jax.jit(
+        lambda a: _store_and_load(a, blocks + 1, out_dtype=dst_dtype)
+    )(x)
+
+    expected_large = x.astype(dst_dtype)
+    pad_cols = blocks * chunk_cols - cols
+    padded = np.pad(np.asarray(expected_large), ((0, 0), (0, pad_cols)))
+    expected_compact = padded.reshape(rows, blocks, packing, _LANES)
+    helper_assert.assert_bit_exact(
+        np.asarray(compact)[:, :blocks], expected_compact
+    )
+    helper_assert.assert_bit_exact(large, expected_large)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="s32_to_s8",
+          src_dtype=jnp.int32,
+          dst_dtype=jnp.int8,
+          cols=512,
+      ),
+      dict(
+          testcase_name="bf16_to_f32",
+          src_dtype=jnp.bfloat16,
+          dst_dtype=jnp.float32,
+          cols=256,
+      ),
+      dict(
+          testcase_name="f32_to_fp8",
+          src_dtype=jnp.float32,
+          dst_dtype=jnp.float8_e4m3fn,
+          cols=512,
+      ),
+  )
+  def test_store_unsupported_dtype_conversion_raises(
+      self,
+      src_dtype: jax.typing.DTypeLike,
+      dst_dtype: jax.typing.DTypeLike,
+      cols: int,
+  ):
+    src_dtype, dst_dtype = jnp.dtype(src_dtype), jnp.dtype(dst_dtype)
+    x = jnp.zeros((8, cols), src_dtype)
+    packing = layout_util.get_packing(dst_dtype)
+    blocks = (cols + packing * _LANES - 1) // (packing * _LANES)
+    with self.assertRaisesRegex(
+        NotImplementedError,
+        "store_large_to_compact only supports matching dtypes",
+    ):
+      jax.jit(lambda a: _store_and_load(a, blocks, out_dtype=dst_dtype))(x)
 
 
 class LanePackingTest(parameterized.TestCase):
@@ -124,8 +206,8 @@ class LanePackingTest(parameterized.TestCase):
     outputs = jax.jit(_round_trip)(inputs)
     for expected, actual in zip(inputs, outputs, strict=True):
       self.assertEqual(actual.shape, (rows, broadcast_size))
-      np.testing.assert_array_equal(
-          np.asarray(actual),
+      helper_assert.assert_bit_exact(
+          actual,
           np.broadcast_to(np.asarray(expected), (rows, broadcast_size)),
       )
 
@@ -145,16 +227,16 @@ class LanePackingTest(parameterized.TestCase):
     )(packed)
     self.assertLen(outputs, 1)
     self.assertEqual(outputs[0].shape, (rows, broadcast_size))
-    np.testing.assert_array_equal(
-        np.asarray(outputs[0]),
+    helper_assert.assert_bit_exact(
+        outputs[0],
         np.broadcast_to(np.asarray(scale), (rows, broadcast_size)),
     )
 
   def test_split_along_lane_masks_other_lanes(self):
     rows = 8
     scale = jax.random.normal(jax.random.key(0), (rows, 1), jnp.float32)
-    packed = jnp.full((rows, _LANES), 99.0, dtype=jnp.float32).at[:, :1].set(
-        scale
+    packed = (
+        jnp.full((rows, _LANES), 99.0, dtype=jnp.float32).at[:, :1].set(scale)
     )
     outputs = jax.jit(
         lambda x: layout_util.split_along_lane(
@@ -163,8 +245,8 @@ class LanePackingTest(parameterized.TestCase):
     )(packed)
     self.assertLen(outputs, 1)
     self.assertEqual(outputs[0].shape, (rows, 256))
-    np.testing.assert_array_equal(
-        np.asarray(outputs[0]),
+    helper_assert.assert_bit_exact(
+        outputs[0],
         np.broadcast_to(np.asarray(scale), (rows, 256)),
     )
 

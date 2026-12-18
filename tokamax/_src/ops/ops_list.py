@@ -24,6 +24,9 @@ class Platform(enum.StrEnum):
   TPU = "tpu"
 
 
+_ACCELERATORS = frozenset({Platform.GPU, Platform.TPU})
+
+
 def _check_name(owner: object, name: object) -> None:
   if not isinstance(name, str) or not name:
     raise ValueError(
@@ -50,6 +53,8 @@ CUDNN = Backend("cudnn", frozenset({Platform.GPU}))
 
 @dataclasses.dataclass(frozen=True)
 class Impl:
+  """Kernel implementation metadata."""
+
   name: str
   backend: Backend
   module: str
@@ -60,6 +65,13 @@ class Impl:
   def __post_init__(self) -> None:
     _check_name(self, self.name)
 
+  @property
+  def kernel_platforms(self) -> frozenset[Platform]:
+    """GPU/TPU platforms for non-XLA kernel implementations, else empty."""
+    if self.backend == XLA:
+      return frozenset()
+    return self.backend.platforms & _ACCELERATORS
+
 
 @dataclasses.dataclass(frozen=True)
 class Op:
@@ -68,9 +80,15 @@ class Op:
   name: str
   apis: tuple[str, ...]
   impls: tuple[Impl, ...]
+  # Extra accelerator platforms of ops that depend on this op's api or base.
+  dependent_platforms: frozenset[Platform] = frozenset()
 
   def __post_init__(self) -> None:
     _check_name(self, self.name)
+    if invalid := self.dependent_platforms - _ACCELERATORS:
+      raise ValueError(
+          f"Op '{self.name}' has invalid dependent_platforms: {sorted(invalid)}"
+      )
 
   @property
   def op_dir(self) -> str:
@@ -219,6 +237,47 @@ OPS: tuple[Op, ...] = (
         ),
     ),
     Op(
+        name="indexer_kd",
+        apis=("tokamax.ops.experimental.indexer_kd_dense",),
+        impls=(
+            Impl(
+                name="xla",
+                backend=XLA,
+                module="_src/ops/experimental/indexer_kd/base.py",
+            ),
+            Impl(
+                name="mosaic",
+                backend=MOSAIC_TPU,
+                module="_src/ops/experimental/indexer_kd/pallas_mosaic_tpu.py",
+            ),
+        ),
+    ),
+    Op(
+        name="lightning_indexer_training",
+        apis=(
+            "tokamax.ops.experimental.lightning_indexer_scores",
+            "tokamax.ops.experimental.lightning_indexer_topk",
+        ),
+        impls=(
+            Impl(
+                name="xla",
+                backend=XLA,
+                module=(
+                    "_src/ops/experimental/lightning_indexer_training/"
+                    "training_base.py"
+                ),
+            ),
+            Impl(
+                name="mosaic",
+                backend=MOSAIC_TPU,
+                module=(
+                    "_src/ops/experimental/lightning_indexer_training/"
+                    "training_pallas_mosaic_tpu.py"
+                ),
+            ),
+        ),
+    ),
+    Op(
         name="topk",
         apis=("tokamax.ops.top_k",),
         impls=(
@@ -252,7 +311,10 @@ OPS: tuple[Op, ...] = (
     ),
     Op(
         name="sparse_mla",
-        apis=("tokamax.ops.sparse_mla",),
+        apis=(
+            "tokamax.ops.sparse_mla",
+            "tokamax.ops.sparse_mla_training",
+        ),
         impls=(
             Impl(
                 name="xla",
@@ -393,6 +455,22 @@ OPS: tuple[Op, ...] = (
         ),
     ),
     Op(
+        name="jagged_hstu",
+        apis=("tokamax.ops.experimental.jagged_hstu_attention",),
+        impls=(
+            Impl(
+                name="xla",
+                backend=XLA,
+                module="_src/ops/experimental/jagged_hstu/base.py",
+            ),
+            Impl(
+                name="mosaic_tpu",
+                backend=MOSAIC_TPU,
+                module="_src/ops/experimental/jagged_hstu/pallas_mosaic_tpu.py",
+            ),
+        ),
+    ),
+    Op(
         name="mla",
         apis=(),
         impls=(
@@ -466,9 +544,14 @@ OPS: tuple[Op, ...] = (
                 module="_src/ops/experimental/rwkv7/base.py",
             ),
             Impl(
-                name="mosaic",
+                name="mosaic_tpu",
                 backend=MOSAIC_TPU,
                 module="_src/ops/experimental/rwkv7/pallas_mosaic_tpu.py",
+            ),
+            Impl(
+                name="mosaic_gpu",
+                backend=MOSAIC_GPU,
+                module="_src/ops/experimental/rwkv7/pallas_mosaic_gpu.py",
             ),
         ),
     ),
@@ -666,13 +749,6 @@ OPS: tuple[Op, ...] = (
                 module="_src/ops/linear_softmax_cross_entropy_loss/base.py",
             ),
             Impl(
-                name="chunked_xla",
-                backend=XLA,
-                module=(
-                    "_src/ops/linear_softmax_cross_entropy_loss/chunked_xla.py"
-                ),
-            ),
-            Impl(
                 name="mosaic_tpu",
                 backend=MOSAIC_TPU,
                 module=(
@@ -699,6 +775,27 @@ OPS: tuple[Op, ...] = (
         ),
     ),
     Op(
+        name="muir",
+        apis=("tokamax.ops.experimental.muir_attention",),
+        impls=(
+            Impl(
+                name="xla",
+                backend=XLA,
+                module="_src/ops/experimental/muir/base.py",
+            ),
+            Impl(
+                name="xla_chunked",
+                backend=XLA,
+                module="_src/ops/experimental/muir/xla_chunked.py",
+            ),
+            Impl(
+                name="mosaic_tpu",
+                backend=MOSAIC_TPU,
+                module="_src/ops/experimental/muir/pallas_mosaic_tpu.py",
+            ),
+        ),
+    ),
+    Op(
         name="gated_linear_unit",
         apis=("tokamax.gated_linear_unit",),
         impls=(
@@ -708,9 +805,14 @@ OPS: tuple[Op, ...] = (
                 module="_src/ops/gated_linear_unit/base.py",
             ),
             Impl(
-                name="mosaic",
+                name="mosaic_gpu",
                 backend=MOSAIC_GPU,
                 module="_src/ops/gated_linear_unit/pallas_mosaic_gpu.py",
+            ),
+            Impl(
+                name="mosaic_tpu",
+                backend=MOSAIC_TPU,
+                module="_src/ops/gated_linear_unit/pallas_mosaic_tpu.py",
             ),
             Impl(
                 name="triton",
@@ -723,6 +825,8 @@ OPS: tuple[Op, ...] = (
                 module="_src/ops/gated_linear_unit/cutedsl.py",
             ),
         ),
+        # Used by triangle_multiplication.
+        dependent_platforms=frozenset({Platform.TPU}),
     ),
     Op(
         name="normalization",
@@ -744,6 +848,8 @@ OPS: tuple[Op, ...] = (
                 module="_src/ops/normalization/triton.py",
             ),
         ),
+        # Used by triangle_multiplication.
+        dependent_platforms=frozenset({Platform.TPU}),
     ),
     Op(
         name="triangle_multiplication",
@@ -807,6 +913,17 @@ OPS: tuple[Op, ...] = (
         ),
     ),
     Op(
+        name="ple",
+        apis=(),
+        impls=(
+            Impl(
+                name="mosaic_tpu",
+                backend=MOSAIC_TPU,
+                module="_src/ops/experimental/ple/ple_gate_conv.py",
+            ),
+        ),
+    ),
+    Op(
         name="ssd_scan",
         apis=(),
         impls=(
@@ -853,6 +970,40 @@ OPS: tuple[Op, ...] = (
                 name="out_proj",
                 backend=MOSAIC_TPU,
                 module="_src/ops/experimental/fused_qkv_proj/kernel/out_proj/kernel.py",
+            ),
+        ),
+    ),
+    Op(
+        name="sorting",
+        apis=(),
+        impls=(
+            Impl(
+                name="xla",
+                backend=XLA,
+                module="_src/ops/experimental/sorting/base.py",
+            ),
+            Impl(
+                name="mosaic_tpu_vmem",
+                backend=MOSAIC_TPU,
+                module=(
+                    "_src/ops/experimental/sorting/transpose_planar_sort.py"
+                ),
+            ),
+            Impl(
+                name="mosaic_tpu_hbm",
+                backend=MOSAIC_TPU,
+                module="_src/ops/experimental/sorting/hbm_sample_sort.py",
+            ),
+        ),
+    ),
+    Op(
+        name="qsa",
+        apis=(),
+        impls=(
+            Impl(
+                name="group_union_mosaic_tpu",
+                backend=MOSAIC_TPU,
+                module="_src/ops/experimental/qsa/group_union/pallas_tc.py",
             ),
         ),
     ),

@@ -14,6 +14,9 @@
 # ==============================================================================
 """Production-shape numerics and XProf traces for the MoE layer."""
 
+import itertools
+
+from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
@@ -23,6 +26,7 @@ from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_shapes
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
 from tokamax._src.ops.experimental.routing_moe.test.layer import moe_test_base
 from tokamax._src.ops.experimental.routing_moe.test.layer import moe_test_lib
 
@@ -33,6 +37,31 @@ _NON_SHARED_EXPERT_CASES = tuple(
 )
 _SHARED_EXPERT_CASES = tuple(
     c for c in helper_cases.PROD_CASES if c.shape.has_shared_expert
+)
+_AUTO_QUANT_GATHER_CONFIGS = (
+    (helper_shapes.QWEN_35_397B, helper_cases.MoESharding(ep=8), True),
+    (helper_shapes.QWEN_35_397B, helper_cases.MoESharding(ep=8), False),
+    (helper_shapes.QWEN_35_397B, helper_cases.MoESharding(ep=4, tp=2), False),
+    (helper_shapes.QWEN_35_397B, helper_cases.MoESharding(tp=8), False),
+    (helper_shapes.QWEN_35_397B, helper_cases.MoESharding(ep=4), True),
+    (helper_shapes.QWEN_35_397B, helper_cases.MoESharding(ep=2), True),
+    (helper_shapes.GLM_5_3, helper_cases.MoESharding(ep=8), True),
+    (helper_shapes.GLM_5_3, helper_cases.MoESharding(ep=8), False),
+)
+_AUTO_QUANT_GATHER_CASES = tuple(
+    dict(
+        testcase_name=(
+            f"_{shape.name}_{num_tokens}_ep{sharding.ep}_tp{sharding.tp}"
+            f"_{'remote' if remote_scatter else 'local'}"
+        ),
+        shape=shape,
+        num_tokens=num_tokens,
+        sharding=sharding,
+        remote_scatter=remote_scatter,
+    )
+    for (shape, sharding, remote_scatter), num_tokens in itertools.product(
+        _AUTO_QUANT_GATHER_CONFIGS, (512, 1024, 2048)
+    )
 )
 
 
@@ -77,7 +106,7 @@ class MoEProdTest(moe_test_base.MoETestCase):
         layout,
         reduce_output=remote_scatter,
         capture_xprof=True,
-        moe_plan=moe_plan_lib.RoutingMoEPlan(remote_scatter=remote_scatter),
+        plan=moe_plan_lib.RoutingMoEPlan(remote_scatter=remote_scatter),
     )
 
   @parameterized.product(
@@ -106,33 +135,112 @@ class MoEProdTest(moe_test_base.MoETestCase):
         helper_cases.MoESharding(ep=4),
     )
     layout = moe_test_lib.WeightLayout(case.sharding, use_sp=use_sp)
-    moe_plan = moe_plan_lib.RoutingMoEPlan(
+    plan = moe_plan_lib.RoutingMoEPlan(
         remote_scatter=remote_scatter, scatter_format=scatter_format
     )
     self.check_case(
         case,
         layout,
         capture_xprof=True,
-        moe_plan=moe_plan,
+        plan=plan,
     )
 
   @parameterized.named_parameters(
       dict(
           testcase_name="_unfused",
+          # Unfused GMM requires local_intermediate_size % 256 == 0
+          # (QWEN_35_397B has intermediate_size=1024).
+          case=helper_cases.Case(
+              "qwen_35_397b_8_ep4",
+              helper_shapes.QWEN_35_397B,
+              8,
+              helper_cases.MoESharding(ep=4),
+          ),
           gmm_plan=gmm_plan_lib.RoutingGmmPlan(fuse_up_and_down=False),
       ),
       dict(
           testcase_name="_tm32_b3",
+          case=helper_cases.QWEN_38_FLASH_NEXT_8,
           gmm_plan=gmm_plan_lib.RoutingGmmPlan(tile_m=32, num_w_buffers=3),
       ),
   )
-  def test_gmm_plan(self, gmm_plan: gmm_plan_lib.RoutingGmmPlan):
+  def test_gmm_plan(
+      self,
+      *,
+      case: helper_cases.Case,
+      gmm_plan: gmm_plan_lib.RoutingGmmPlan,
+  ):
     """Runs a production case with gmm plans other than the default one."""
     self.check_case(
-        helper_cases.QWEN_38_FLASH_NEXT_8,
+        case,
         reduce_output=False,
         capture_xprof=True,
-        gmm_plan=gmm_plan,
+        plan=moe_plan_lib.RoutingMoEPlan(gmm_plan=gmm_plan),
+    )
+
+  @parameterized.product(
+      num_tokens=(8, 8192),
+      padded_ratio=(0.25, 0.5, 0.75),
+  )
+  def test_padded_qwen35_ep8(self, num_tokens: int, padded_ratio: float):
+    """Checks padded single-layer Qwen3.5 397B EP=8 numerics and latency."""
+    case = helper_cases.Case(
+        f"qwen_35_397b_{num_tokens}_ep8",
+        helper_shapes.QWEN_35_397B,
+        num_tokens,
+        helper_cases.MoESharding(ep=8),
+    )
+    helper_util.skip_unless_supported(self, min_devices=case.sharding.num_cores)
+    layout = moe_test_lib.WeightLayout(case.sharding, use_sp=True)
+    plan = moe_plan_lib.RoutingMoEPlan(remote_scatter=True)
+    moe_case = moe_test_lib.MoECase.make_case(case, layout, plan=plan)
+    actual, latency_us = moe_case.profile(
+        self.mode,
+        reduce_output=True,
+        plan=plan,
+        padded_ratio=padded_ratio,
+        trace=True,
+    )
+    moe_case.assert_close(actual, plan=plan, padded_ratio=padded_ratio)
+    logging.info(
+        "PADDED_MOE %s (pad=%.0f%%): %.1f us",
+        case.name,
+        padded_ratio * 100.0,
+        latency_us,
+    )
+
+  @parameterized.named_parameters(*_AUTO_QUANT_GATHER_CASES)
+  def test_auto_quant_gather(
+      self,
+      *,
+      shape: helper_shapes.MoEShape,
+      num_tokens: int,
+      sharding: helper_cases.MoESharding,
+      remote_scatter: bool,
+  ):
+    """Checks SP=on numerics and latency across the auto FP8 gather cutoff."""
+    case = helper_cases.Case(
+        f"{shape.name}_{num_tokens}_ep{sharding.ep}_tp{sharding.tp}",
+        shape,
+        num_tokens,
+        sharding,
+    )
+    helper_util.skip_unless_supported(self, min_devices=case.sharding.num_cores)
+    layout = moe_test_lib.WeightLayout(case.sharding, use_sp=True)
+    plan = moe_plan_lib.RoutingMoEPlan(remote_scatter=remote_scatter)
+    moe_case = moe_test_lib.MoECase.make_case(case, layout, plan=plan)
+    actual, latency_us = moe_case.profile(
+        self.mode,
+        reduce_output=True,
+        plan=plan,
+        trace=True,
+    )
+    moe_case.assert_close(actual, plan=plan)
+    logging.info(
+        "AUTO_QUANT_GATHER %s (out=%s): %.2f us",
+        case.name,
+        "remote" if remote_scatter else "local",
+        latency_us,
     )
 
 
