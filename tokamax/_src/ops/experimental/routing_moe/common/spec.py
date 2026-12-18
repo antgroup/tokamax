@@ -40,6 +40,17 @@ class SubchannelQuantSpec:
 
 @dataclass_util.require_no_default
 @dataclasses.dataclass(frozen=True)
+class E4m3SubchannelQuantSpec(SubchannelQuantSpec):
+  """Subchannel weight scales in `float8_e4m3fn` with a float32 global scale.
+
+  Scales are packed `[group, num_blocks // packing, packing, out]`, where
+  `packing` (`WeightSpec.scale_packing`) scales share one 32-bit word. A
+  `[group, 1, out]` float32 global scale multiplies each output channel.
+  """
+
+
+@dataclass_util.require_no_default
+@dataclasses.dataclass(frozen=True)
 class LaneStridedQuantSpec:
   """Elements strided by 128 lanes in `block_col_size` columns share a scale."""
 
@@ -135,7 +146,8 @@ class ActivationSpec:
   """Static shape, dtype, and quantization spec of a compact activation."""
 
   row_size: int
-  # Logical column size. Physical column size is `col_size + quant_col_size`.
+  # Logical column size. Physical compact storage rounds this up to
+  # `padded_col_size` before appending `quant_col_size`.
   col_size: int
   dtype: jnp.dtype
   quant: QuantSpec | None
@@ -190,6 +202,11 @@ class ActivationSpec:
     return self.physical_compact_shape[1]
 
   @property
+  def padded_col_size(self) -> int:
+    """Logical column width padded up to a whole compact chunk."""
+    return layout_util.to_large_shape(self.logical_compact_shape)[1]
+
+  @property
   def logical_compact_shape(self) -> tuple[int, int, int, int]:
     return layout_util.to_compact_shape(
         (self.row_size, self.col_size), self.dtype
@@ -198,7 +215,7 @@ class ActivationSpec:
   @property
   def physical_compact_shape(self) -> tuple[int, int, int, int]:
     return layout_util.to_compact_shape(
-        (self.row_size, self.col_size + self.quant_col_size), self.dtype
+        (self.row_size, self.padded_col_size + self.quant_col_size), self.dtype
     )
 
   @property
@@ -232,6 +249,12 @@ class WeightSpec:
               f"quant block_size ({block_size}) must divide in_size"
               f" ({self.in_size})."
           )
+        num_blocks = self.in_size // block_size
+        if num_blocks % self.scale_packing != 0:
+          raise ValueError(
+              f"Scale num_blocks ({num_blocks}) must be a multiple of the"
+              f" scale packing ({self.scale_packing})."
+          )
       case BlockScaledQuantSpec():
         fp8_dtypes = (jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float8_e5m2))
         if self.dtype not in fp8_dtypes:
@@ -256,10 +279,17 @@ class WeightSpec:
   def scale_dtype(self) -> jnp.dtype:
     assert self.quant is not None
     match self.quant:
+      case E4m3SubchannelQuantSpec():
+        return jnp.dtype(jnp.float8_e4m3fn)
       case SubchannelQuantSpec():
         return jnp.dtype(jnp.float32)
       case BlockScaledQuantSpec():
         return jnp.dtype(jnp.float8_e8m0fnu)
+
+  @property
+  def scale_packing(self) -> int:
+    """Number of block scales in one 32-bit word."""
+    return layout_util.get_packing(self.scale_dtype)
 
   @property
   def scale_shape(self) -> tuple[int, int, int] | tuple[int, int, int, int]:
@@ -267,13 +297,55 @@ class WeightSpec:
     match self.quant:
       case SubchannelQuantSpec(block_size=block_size):
         num_blocks = self.in_size // block_size
-        return (self.group_size, num_blocks, 1, self.out_size)
+        return (
+            self.group_size,
+            num_blocks // self.scale_packing,
+            self.scale_packing,
+            self.out_size,
+        )
       case BlockScaledQuantSpec(scale_rows=scale_rows):
         return (self.group_size, scale_rows, self.out_size)
 
   @property
+  def has_global_scale(self) -> bool:
+    return isinstance(self.quant, E4m3SubchannelQuantSpec)
+
+  @property
+  def global_scale_dtype(self) -> jnp.dtype:
+    assert self.has_global_scale
+    return jnp.dtype(jnp.float32)
+
+  @property
+  def global_scale_shape(self) -> tuple[int, int, int]:
+    assert self.has_global_scale
+    return (self.group_size, 1, self.out_size)
+
+  @property
   def bias_shape(self) -> tuple[int, int, int]:
     return (self.group_size, 1, self.out_size)
+
+
+type AxisSpec = str | tuple[str, ...] | None
+
+
+def normalize_axis(axis: AxisSpec) -> tuple[str, ...]:
+  """Normalizes an axis spec to a flat, duplicate-free tuple of axis names."""
+  if axis is None:
+    return ()
+  if isinstance(axis, str):
+    return (axis,)
+  if isinstance(axis, tuple):
+    for ax in axis:
+      if not isinstance(ax, str):
+        raise TypeError(
+            f"Axis tuple elements must be str, got {ax!r} in {axis!r}."
+        )
+    if len(set(axis)) != len(axis):
+      raise ValueError(f"Axis tuple contains duplicate names: {axis!r}.")
+    return axis
+  raise TypeError(
+      f"Axis spec must be str, tuple[str, ...], or None. Got {axis!r}."
+  )
 
 
 @dataclass_util.require_no_default
@@ -282,5 +354,18 @@ class RoutingSpec:
   """Static description of a row-index map."""
 
   num_indices: int
-  # Mesh axis across which indices address remote devices via collective DMA.
-  remote_axis: str | None
+  # Mesh axes across which indices address remote devices via collective DMA.
+  # None when routing stays local to the device.
+  remote_axis: tuple[str, ...] | None
+
+  def __post_init__(self) -> None:
+    if self.remote_axis is None:
+      return
+    if not isinstance(self.remote_axis, tuple):
+      raise TypeError(
+          "remote_axis must be tuple[str, ...] or None, got"
+          f" {self.remote_axis!r}."
+      )
+    if not self.remote_axis:
+      raise ValueError("remote_axis must be non-empty or None.")
+    normalize_axis(self.remote_axis)

@@ -31,6 +31,7 @@ from typing import Any, Final, Literal, cast, overload
 import jax
 from jax.experimental import layout as jax_layout
 from jax.experimental.mosaic.gpu import profiler
+import jax.numpy as jnp
 import numpy as np
 from tokamax._src import batching
 from tokamax._src import numerics
@@ -43,13 +44,17 @@ try:
 except ImportError:
   get_kernel_stats_tool = None
 
-type BenchmarkMode = Literal['forward', 'forward_res', 'vjp', 'forward_and_vjp']
+type BenchmarkMode = Literal[
+    'forward', 'forward_res', 'vjp', 'forward_and_vjp', 'jvp'
+]
 # Timer functions return the time delta in ms and a dictionary of metadata.
 type Timer = Callable[[bool], tuple[float, dict[str, Any]]]
 type TimingMethod = Literal['wallclock', 'cupti', 'xprof', 'hermetic_xprof']
 
 type PyTree = Any
-type Ret[T] = T | tuple[jax.Array, ...] | tuple[T, tuple[jax.Array, ...]]
+type Ret[T] = (
+    T | tuple[jax.Array, ...] | tuple[T, tuple[jax.Array, ...]] | tuple[T, T]
+)
 
 logger = logging.getLogger(__name__)
 
@@ -424,8 +429,9 @@ def standardize_function[T](
 ]:
   """Creates a standardized function for testing and benchmarking.
 
-  Any jax.ShapeDtypeStruct in kwargs is initialized randomly. In addition,
-  output gradients are randomly initialized.
+  Any `jax.ShapeDtypeStruct` in `args` or `kwargs` is initialized randomly. The
+  VJP modes use the output as the cotangent. The JVP mode uses the inputs as the
+  tangents.
 
   Arguments:
     f: a JAX function.
@@ -433,17 +439,18 @@ def standardize_function[T](
       be replaced with randomly initialized arrays.
     kwargs: Keyword arguments to `f`. Any `jax.ShapeDtypeStruct` objects will be
       replaced with randomly initialized arrays.
-    mode: One of 'forward' (default), 'forward_res', 'vjp' or 'forward_and_vjp'.
-      'forward' is the standard function evaluation. 'forward_res' is a forward
-      pass that computes residuals. 'vjp' computes the VJP-function.
-      'forward_and_vjp' computes a full forward and VJP pass. Note that 'vjp'
-      will bake in all intermediates into the HLO, which can cause OOM errors.
+    mode: One of 'forward' (default), 'forward_res', 'vjp', 'forward_and_vjp',
+      or 'jvp'. 'forward' is the standard function evaluation. 'forward_res' is
+      a forward pass that computes residuals. 'vjp' computes the VJP-function.
+      'forward_and_vjp' computes a full forward and VJP pass. 'jvp' computes a
+      full forward and JVP pass via `jax.jvp`. Mode 'vjp' bakes all
+      intermediates into the HLO, which can cause OOM errors.
     seed: The seed used for initializing arrays. If `None`, the arguments are
       not initialized, but any `batching.BatchedShapeDtype` objects are
       conformed to `jax.ShapeDtypeStruct`s.
 
   Returns:
-    A tuple `(new_function, array_args)`, where `array_args` is a list of all
+    A tuple `(new_function, array_args)`, where `array_args` is a tuple of all
     arrays in `args`. `new_function(array_args)` will evaluate.
   """
   ba = inspect.signature(f).bind(*args, **({} if kwargs is None else kwargs))
@@ -499,6 +506,19 @@ def standardize_function[T](
     out, f_vjp = jax.vjp(forward, arrays)
     arrays, dout_tree = jax.tree.flatten(out)
     func = lambda arrays: f_vjp(dout_tree.unflatten(arrays))
+  elif mode == 'jvp':
+
+    def jvp_full(xs):
+      # The barrier stops XLA sharing work between primals and tangents.
+      tangents = tuple(
+          jax.lax.optimization_barrier(x)
+          if jnp.issubdtype(x.dtype, jnp.inexact)
+          else np.zeros(x.shape, jax.dtypes.float0)
+          for x in xs
+      )
+      return jax.jvp(forward, (tuple(xs),), (tangents,))
+
+    func = jvp_full
   else:
     raise ValueError(f'Unsupported mode: {mode}')
 
@@ -724,9 +744,7 @@ def register_benchmark(
     impl: Callable[..., Any],
     kwargs: Mapping[str, Any] | Callable[[], Mapping[str, Any]] | None = None,
     *,
-    mode: Literal[
-        'forward', 'forward_res', 'vjp', 'forward_and_vjp'
-    ] = 'forward',
+    mode: BenchmarkMode = 'forward',
     items_processed_fn: Callable[..., int] | None = None,
     raise_on_error: bool = True,
     metadata: dict[str, Any] | None = None,
@@ -734,9 +752,13 @@ def register_benchmark(
 ):
   """Creates and registers a Google benchmark."""
 
-  bmark_name = f'{name}_{mode}_{impl_name}'
+  if kwargs is None:
+    kwargs = {}
+
   if metadata is None:
     metadata = {}
+
+  bmark_name = f'{name}_{mode}_{impl_name}'
 
   # Import lazily, allowing this module to be used without `google_benchmark`.
   import google_benchmark  # pylint: disable=g-import-not-at-top
@@ -744,12 +766,28 @@ def register_benchmark(
   @google_benchmark.option.unit(google_benchmark.kMicrosecond)
   @google_benchmark.option.use_manual_time()
   @google_benchmark.option.iterations(1)
-  def bmark(state, metadata=metadata):
+  def bmark(state, impl=impl):
     kwargs_ = kwargs() if callable(kwargs) else kwargs
-    f, x = standardize_function(impl, kwargs=kwargs_, mode=mode)
-    skip_fn = lambda e: state.skip_with_error(str(e).lstrip().splitlines()[0])
+    metadata_ = dict(metadata)
+
+    def skip_fn(e: Exception) -> None:
+      lines = str(e).lstrip().splitlines()
+      state.skip_with_error(lines[0] if lines else type(e).__name__)
 
     try:
+      if hasattr(impl, 'supported_on'):
+        if not getattr(impl, 'bypass_device_check', False):
+          device = jax.devices()[0]
+          if not impl.supported_on(device):
+            raise NotImplementedError(f'Not supported on {device.device_kind}.')
+
+      if hasattr(impl, 'bind') and hasattr(impl, 'replace'):
+        config = impl.bind(**kwargs_).default_config
+        impl = impl.replace(config=config)
+        if type(config).__name__ != 'NullConfig':
+          metadata_['config'] = config
+
+      f, x = standardize_function(impl, kwargs=kwargs_, mode=mode)
       benchmark_data = compile_benchmark(f, x)(x, **bmark_kwargs)
     except NotImplementedError as e:
       skip_fn(e)
@@ -765,9 +803,9 @@ def register_benchmark(
     max_ = max(benchmark_data.evaluation_times_ms)
     stddev = np.std(benchmark_data.evaluation_times_ms)
     label = f'min={min_:.3f}, max={max_:.3f}, σ/median={stddev / median:.3f}'
-    metadata |= benchmark_data.metadata
-    if metadata:
-      label += f', {metadata}'
+    metadata_ |= benchmark_data.metadata
+    if metadata_:
+      label += f', {metadata_}'
 
     while state:
       state.set_iteration_time(median / 1e3)
@@ -777,30 +815,3 @@ def register_benchmark(
       state.items_processed = items_processed_fn(**kwargs_)
 
   google_benchmark.register(bmark, name=bmark_name)
-
-
-def get_benchmark_registrar(
-    impls: dict[str, Callable[..., Any]],
-) -> Callable[..., None]:
-  """Returns a function that registers benchmarks by implementation name."""
-
-  def registrar(name, impl_name, kwargs, **bmark_kwargs):
-    impl = impls[impl_name]
-    if hasattr(impl, 'bind') and hasattr(impl, 'replace'):
-      kwargs_ = kwargs() if callable(kwargs) else kwargs
-      try:
-        config = impl.bind(**kwargs_).default_config
-      except NotImplementedError:
-        metadata = None
-      else:
-        impl = impl.replace(config=config)
-        is_null_config = type(config).__name__ == 'NullConfig'
-        metadata = None if is_null_config else dict(config=config)
-    else:
-      metadata = None
-
-    register_benchmark(
-        name, impl_name, impl, kwargs, metadata=metadata, **bmark_kwargs
-    )
-
-  return registrar

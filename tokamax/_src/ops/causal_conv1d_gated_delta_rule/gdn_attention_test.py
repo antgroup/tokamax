@@ -16,6 +16,7 @@
 
 import dataclasses
 import functools
+import inspect
 import math
 import sys
 from typing import Any
@@ -34,6 +35,7 @@ from tokamax._src.ops.causal_conv1d_gated_delta_rule import config
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import memory_ref
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import test_base
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import tiling
+from tokamax._src.ops.causal_conv1d_gated_delta_rule import vmem_ldst
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import wrapper
 
 _RACE_REPEATS = flags.DEFINE_integer(
@@ -2278,6 +2280,113 @@ class GDNAttentionTest(parameterized.TestCase):
       )
       self.assertEqual(vmem_declared, total_declared)
 
+  def test_vmem_estimate_aligns_chunk_sz_to_num_lanes(self):
+    d_k, d_v, num_lanes = 128, 128, 128
+    limit_w1 = config.GDNConfig.get_vmem_limit_bytes(
+        1, vmem_capacity_bytes=64 * 1024 * 1024
+    )
+    # KDA does not tile value heads, so 48-head KDA with float32 state crosses
+    # the 51.2 MiB limit once [chunk_sz, chunk_sz] scratch pads to num_lanes
+    # (52.5 MiB vs. 48.8 MiB unaligned) and steps down from chunk=64 to 32.
+    kda_heads = 48
+    kda_conv_dim = 2 * kda_heads * d_k + kda_heads * d_v
+    est_kda_c64 = tiling.get_vmem_estimate_bytes(
+        tile_b=1,
+        chunk_sz=64,
+        n_kq=kda_heads,
+        n_v=kda_heads,
+        d_k=d_k,
+        d_v=d_v,
+        kernel_size=4,
+        act_out_bytes=2,
+        rec_state_bytes=4,
+        num_lanes=num_lanes,
+        conv_state_dim_size=kda_conv_dim,
+        attention_mode=config.AttentionMode.KDA,
+        is_2d_bf16=True,
+    )
+    self.assertGreater(est_kda_c64, limit_w1)
+    tile_kda = tiling.calculate_mixed_tile_size(
+        seq_len=64,
+        n_kq=kda_heads,
+        n_v=kda_heads,
+        d_k=d_k,
+        d_v=d_v,
+        conv_state_dim_size=kda_conv_dim,
+        act_out_dtype=jnp.dtype(jnp.bfloat16),
+        recurrent_state_dtype=jnp.dtype(jnp.float32),
+        num_lanes=num_lanes,
+        vmem_capacity_limit_bytes=limit_w1,
+        attention_mode=config.AttentionMode.KDA,
+        is_2d_bf16=True,
+    )
+    self.assertEqual(tile_kda, 32)
+
+    # 2D GDN prefill tiles value heads in 32-head groups for both float32 and
+    # 2D bfloat16 inputs, so 64-head float32-state shapes keep chunk=64 on
+    # 64 MiB VMEM instead of dropping to chunk=32.
+    n_kq, n_v = 16, 64
+    conv_dim = 2 * n_kq * d_k + n_v * d_v
+    for act_dtype, rec_dtype, is_2d_bf16 in (
+        (jnp.float32, jnp.float32, False),
+        (jnp.bfloat16, jnp.bfloat16, False),
+        (jnp.bfloat16, jnp.float32, True),
+    ):
+      with self.subTest(
+          act_dtype=act_dtype, rec_dtype=rec_dtype, is_2d_bf16=is_2d_bf16
+      ):
+        tile = tiling.calculate_mixed_tile_size(
+            seq_len=4096,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            conv_state_dim_size=conv_dim,
+            act_out_dtype=jnp.dtype(act_dtype),
+            recurrent_state_dtype=jnp.dtype(rec_dtype),
+            num_lanes=num_lanes,
+            vmem_capacity_limit_bytes=limit_w1,
+            is_2d_bf16=is_2d_bf16,
+        )
+        self.assertEqual(tile, 64)
+
+    self.assertTrue(
+        tiling.uses_2d_prefill_conv(
+            is_decode=False,
+            window_size=1,
+            chunk_sz=8,
+            d_k=d_k,
+            d_v=d_v,
+            is_2d_bf16=False,
+            num_sublanes=8,
+            num_lanes=num_lanes,
+        )
+    )
+    self.assertFalse(
+        tiling.uses_2d_prefill_conv(
+            is_decode=False,
+            window_size=1,
+            chunk_sz=8,
+            d_k=d_k,
+            d_v=d_v,
+            is_2d_bf16=True,
+            num_sublanes=8,
+            num_lanes=num_lanes,
+        )
+    )
+    self.assertEqual(
+        tiling.get_head_tile_size(
+            n_kq=1, n_v=64, act_out_bytes=2, num_sublanes=8
+        ),
+        64,
+    )
+    self.assertEqual(
+        tiling.get_head_tile_size(
+            n_kq=12, n_v=48, act_out_bytes=2, num_sublanes=8
+        ),
+        48,
+    )
+
   def test_mixed_tile_size_power_of_two_and_max_cap(self):
     """Verifies power-of-two triangular_block_size and max_mixed_tile_size."""
     d_k = d_v = 128
@@ -2350,6 +2459,125 @@ class GDNAttentionTest(parameterized.TestCase):
           mixed_vmem_limit_bytes=limit_w1,
           mixed_tile_size=48,
       )
+
+  def test_mixed_tile_target_caps_fragmented_mixed_steps(self):
+    """Caps C at 64 on fragmented multi-sequence mixed batches."""
+    # Exact 255 / 256 and active_num_seqs * window_size boundaries.
+    target_cases = [
+        ("threshold_255_caps", 270, 16, 1, 64),
+        ("threshold_256_uncapped", 271, 16, 1, 128),
+        ("decode_exact_w1", 16, 16, 1, 128),
+        ("decode_plus_one_w1", 17, 16, 1, 64),
+        ("verify_exact_w4", 64, 16, 4, 128),
+        ("verify_plus_one_w4", 65, 16, 4, 64),
+        ("ragged_b248_n16", 248, 16, 1, 64),
+        ("mixed_b512_n280", 512, 280, 1, 64),
+        ("verify_w4_b384_n64", 384, 64, 4, 64),
+        ("verify_w4_b1024_n64", 1024, 64, 4, 128),
+        ("mixed_b1024_n64", 1024, 64, 1, 128),
+        ("mixed_b1024_n329", 1024, 329, 1, 128),
+        ("mixed_b2048_n32", 2048, 32, 1, 128),
+        ("lone_b256_n8_caps", 256, 8, 1, 64),
+        ("lone_b384_n8_uncapped", 384, 8, 1, 128),
+        ("lone_b768_n8_uncapped", 768, 8, 1, 128),
+        ("single_b128", 128, 1, 1, 128),
+        ("single_b256", 256, 1, 1, 128),
+        ("single_b1024", 1024, 1, 1, 128),
+        ("decode_b64_n64", 64, 64, 1, 128),
+        ("verify_w4_b256_n64", 256, 64, 4, 128),
+    ]
+    for label, b, n, w, expected in target_cases:
+      with self.subTest(label=label):
+        self.assertEqual(tiling.mixed_tile_target(b, n, w), expected, msg=label)
+
+    d_k, d_v, kernel_size = 128, 128, 4
+    bf16 = jnp.dtype(jnp.bfloat16)
+    f32 = jnp.dtype(jnp.float32)
+    vmem_64m = 64 * 1024 * 1024
+    limit_w1 = config.GDNConfig.get_vmem_limit_bytes(
+        1, vmem_capacity_bytes=vmem_64m
+    )
+    limit_w4 = config.GDNConfig.get_vmem_limit_bytes(
+        4, vmem_capacity_bytes=vmem_64m
+    )
+    tpu7_mixed_limit = config.GDNConfig.get_vmem_limit_bytes(
+        vmem_capacity_bytes=vmem_64m
+    )
+
+    # (label, n_kq, n_v, b, n, w, state_dtype, expected_mixed)
+    cases = [
+        ("tpu7_tp8_ragged_b248_n16", 2, 8, 248, 16, 1, bf16, 64),
+        ("tpu7_tp8_mixed_b512_n280", 2, 8, 512, 280, 1, bf16, 64),
+        ("tpu7_tp8_mixed_b1024_n64", 2, 8, 1024, 64, 1, bf16, 128),
+        ("tpu7_tp8_single_b1024_n1", 2, 8, 1024, 1, 1, bf16, 128),
+        ("tpu7_q38_tp4_mixed_b1024_n189", 4, 32, 1024, 189, 1, f32, 128),
+        ("tpu7_q38_tp8_mixed_b1024_n329", 2, 16, 1024, 329, 1, f32, 128),
+        ("tpu7_tp8_verify_w4_b384_n64", 2, 8, 384, 64, 4, bf16, 64),
+        ("tpu7_q38_tp4_verify_w4_b384_n64", 4, 32, 384, 64, 4, f32, 64),
+        ("tpu7_q38_tp4_verify_w4_b1024_n64", 4, 32, 1024, 64, 4, f32, 128),
+        ("tpu7_q38_tp2_vmem_cap_b8192_n1", 8, 64, 8192, 1, 1, f32, 64),
+    ]
+    for label, n_kq, n_v, b, n, w, state_dtype, expected_mixed in cases:
+      with self.subTest(label=label):
+        _, got_mixed = tiling.get_tile_sizes(
+            batch_size=b,
+            num_seqs=n,
+            padded_batch_size=b,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            conv_state_dim_size=2 * n_kq * d_k + n_v * d_v,
+            act_out_dtype=bf16,
+            recurrent_state_dtype=state_dtype,
+            num_lanes=128,
+            decode_vmem_limit_bytes=limit_w4 if w > 1 else limit_w1,
+            mixed_vmem_limit_bytes=tpu7_mixed_limit,
+            window_size=w,
+        )
+        self.assertEqual(got_mixed, expected_mixed, msg=label)
+
+    _, explicit_mixed = tiling.get_tile_sizes(
+        batch_size=248,
+        num_seqs=16,
+        padded_batch_size=248,
+        n_kq=2,
+        n_v=8,
+        d_k=d_k,
+        d_v=d_v,
+        kernel_size=kernel_size,
+        conv_state_dim_size=2 * 2 * d_k + 8 * d_v,
+        act_out_dtype=bf16,
+        recurrent_state_dtype=f32,
+        num_lanes=128,
+        decode_vmem_limit_bytes=limit_w1,
+        mixed_vmem_limit_bytes=tpu7_mixed_limit,
+        window_size=1,
+        mixed_tile_size=128,
+    )
+    self.assertEqual(explicit_mixed, 128)
+
+    # 384 - 63 * 4 = 132 < 256, so GDN would cap to 64; KDA must stay uncapped.
+    _, kda_mixed = tiling.get_tile_sizes(
+        batch_size=384,
+        num_seqs=64,
+        padded_batch_size=384,
+        n_kq=12,
+        n_v=12,
+        d_k=d_k,
+        d_v=d_v,
+        kernel_size=kernel_size,
+        conv_state_dim_size=2 * 12 * d_k + 12 * d_v,
+        act_out_dtype=bf16,
+        recurrent_state_dtype=f32,
+        num_lanes=128,
+        decode_vmem_limit_bytes=limit_w4,
+        mixed_vmem_limit_bytes=tpu7_mixed_limit,
+        window_size=4,
+        attention_mode=config.AttentionMode.KDA,
+    )
+    self.assertEqual(kda_mixed, 128)
 
 
 # ----------------------------------------------------------------------------
@@ -3428,7 +3656,7 @@ class GDNArgSpecsTest(absltest.TestCase):
 
 
 class ChunkedGDNComputeTest(parameterized.TestCase):
-  """Unit tests for precision and sublane-guarded chunked GDN helpers."""
+  """Unit tests for precision, 2D bf16 VMEM, shift, and chunked GDN helpers."""
 
   @parameterized.named_parameters(
       dict(testcase_name="none", precision=None, expected_bf16=True),
@@ -3582,6 +3810,975 @@ class ChunkedGDNComputeTest(parameterized.TestCase):
     np.testing.assert_allclose(
         np.asarray(cumsum_got), cumsum_ref, rtol=1e-5, atol=1e-5
     )
+
+  def test_shift_rows_up(self):
+    num_rows = 64
+    x = jnp.arange(num_rows * 4, dtype=jnp.float32).reshape(num_rows, 4)
+    with mock.patch.object(
+        pltpu, "roll", autospec=True, side_effect=jnp.roll
+    ) as mock_roll:
+      for head_pad in (0, 15, 16, 19, 31, 63):
+        with self.subTest(head_pad=head_pad):
+          mock_roll.reset_mock()
+          got = vmem_ldst.shift_rows_up(x, jnp.int32(head_pad))
+          expected = jnp.roll(x, -head_pad, axis=0)
+          np.testing.assert_array_equal(got, expected)
+          mock_roll.assert_called_once()
+          _, shift_arg, axis_arg = mock_roll.call_args.args
+          self.assertEqual(shift_arg.dtype, jnp.int32)
+          self.assertGreaterEqual(int(shift_arg), 0)
+          self.assertLess(int(shift_arg), num_rows)
+          self.assertEqual(axis_arg, 0)
+
+
+class HeadTiledGDNPrefillTest(parameterized.TestCase):
+  """Tests for head-tiled 2D GDN prefill."""
+
+  def setUp(self):
+    super().setUp()
+    test_base.skip_if_unsupported(self)
+
+  @staticmethod
+  def _make_base_inputs(batch_size: int, num_seqs: int):
+    n_kq, n_v, d_k, d_v, kernel_size = 2, 8, 128, 128, 4
+    dim = 2 * n_kq * d_k + n_v * d_v
+    keys = jax.random.split(jax.random.key(321), 9)
+    init_conv = jax.random.normal(
+        keys[7], (num_seqs + 1, kernel_size - 1, dim), dtype=jnp.float32
+    )
+    init_rec = jax.random.normal(
+        keys[8], (num_seqs + 1, n_v, d_k, d_v), dtype=jnp.float32
+    )
+    base_kwargs = dict(
+        qkv=jax.random.normal(keys[0], (batch_size, dim), dtype=jnp.bfloat16),
+        b=jax.random.normal(keys[1], (batch_size, n_v), dtype=jnp.bfloat16),
+        a=jax.random.normal(keys[2], (batch_size, n_v), dtype=jnp.bfloat16),
+        conv_weight=jax.random.normal(
+            keys[3], (dim, 1, kernel_size), dtype=jnp.bfloat16
+        ),
+        conv_bias=jax.random.normal(keys[4], (dim,), dtype=jnp.bfloat16),
+        a_log=jax.random.normal(keys[5], (n_v,), dtype=jnp.float32),
+        dt_bias=jax.random.normal(keys[6], (n_v,), dtype=jnp.float32),
+        state_indices=jnp.arange(1, num_seqs + 1, dtype=jnp.int32),
+        n_kq=n_kq,
+        n_v=n_v,
+        d_k=d_k,
+        d_v=d_v,
+        kernel_size=kernel_size,
+    )
+    return init_conv, init_rec, base_kwargs
+
+  def test_nonzero_query_start_loc_zero_initializes_leading_rows(self):
+    batch_size = 32
+    num_seqs = 4
+    init_conv, init_rec, base_kwargs = self._make_base_inputs(
+        batch_size=batch_size, num_seqs=num_seqs
+    )
+    query_start_loc = jnp.array([8, 32, 32, 32, 32], dtype=jnp.int32)
+    distribution = jnp.array([0, 0, 1], dtype=jnp.int32)
+    seq_lens = jnp.array([24, 0, 0, 0], dtype=jnp.int32)
+
+    (conv_ref, rec_ref), out_ref = gdn_attention_ref(
+        conv_state=init_conv,
+        recurrent_state=init_rec,
+        query_start_loc=query_start_loc,
+        distribution=distribution,
+        seq_lens=seq_lens,
+        **base_kwargs,
+    )
+    (conv_out, rec_out), out = wrapper.fused_conv1d_gdn(
+        states=(init_conv.copy(), init_rec.copy()),
+        query_start_loc=query_start_loc,
+        distribution=distribution,
+        seq_lens=seq_lens,
+        zero_initialize_out=True,
+        **base_kwargs,
+    )
+
+    np.testing.assert_array_equal(out[:8], jnp.zeros_like(out[:8]))
+    np.testing.assert_allclose(out[8:], out_ref[8:], rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(conv_out[1], conv_ref[1], rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(rec_out[1], rec_ref[1], rtol=3e-2, atol=3e-2)
+    for slot in (0, 2, 3, 4):
+      np.testing.assert_array_equal(conv_out[slot], init_conv[slot])
+      np.testing.assert_array_equal(rec_out[slot], init_rec[slot])
+
+  def test_gdn_vmem_declared_bytes_2d_bf16_matches_create_allocs(self):
+    tpu_info = pltpu.get_tpu_info()
+    num_lanes = tpu_info.num_lanes
+    num_sublanes = tpu_info.num_sublanes
+    d_k = d_v = 128
+    kernel_size = 4
+
+    for n_kq, n_v, tile_sz, is_decode, w_sz, is_2d_out in (
+        (2, 8, 8, True, 1, False),
+        (8, 32, 4, True, 1, False),
+        (16, 64, 2, True, 1, False),
+        (2, 8, 128, False, 1, True),
+        (8, 32, 64, False, 1, True),
+        (16, 64, 64, False, 1, True),
+    ):
+      with self.subTest(
+          n_kq=n_kq,
+          n_v=n_v,
+          tile_sz=tile_sz,
+          is_decode=is_decode,
+          is_2d_out=is_2d_out,
+      ):
+        dim = 2 * n_kq * d_k + n_v * d_v
+        aligned_dim = tiling.align_to(dim, num_lanes)
+        cfg = config.GDNConfig(
+            mode=(
+                config.GDNMode.BATCHED if is_decode else config.GDNMode.PER_SEQ
+            ),
+            dtypes=config.Dtypes(
+                act_in=jnp.dtype(jnp.bfloat16),
+                act_out=jnp.dtype(jnp.bfloat16),
+                compute=jnp.dtype(jnp.float32),
+                recurrent_state=jnp.dtype(jnp.float32),
+                conv_state=jnp.dtype(jnp.float32),
+            ),
+            batch_size=max(tile_sz, num_sublanes * 2),
+            dim_size=aligned_dim,
+            kernel_size=kernel_size,
+            tile_size=tile_sz,
+            num_kq_heads=n_kq,
+            num_v_heads=n_v,
+            kq_head_dim=d_k,
+            v_head_dim=d_v,
+            num_buffers=2,
+            window_size=w_sz,
+        )
+        dummy_meta = memory_ref.MetadataRef(
+            num_tiles=None,
+            records=None,
+            s_idx_has_initial_state=None,
+            s_idx_to_state_indices=None,
+            s_idx_to_read_offset=None,
+            s_idx_to_read_indices=None,
+            s_idx_to_ckpt_indices=None,
+            shape=(1, cfg.seq_tile_size),
+        )
+        qkv_ref: Any = jax.ShapeDtypeStruct((64, aligned_dim), jnp.bfloat16)
+        b_ref: Any = jax.ShapeDtypeStruct(
+            (64, tiling.align_to(n_v, num_lanes)), jnp.bfloat16
+        )
+        a_ref: Any = jax.ShapeDtypeStruct(
+            (64, tiling.align_to(n_v, num_lanes)), jnp.bfloat16
+        )
+        out_ref: Any = (
+            jax.ShapeDtypeStruct((64, n_v * d_v), jnp.bfloat16)
+            if is_2d_out
+            else jax.ShapeDtypeStruct((64, n_v, d_v), jnp.bfloat16)
+        )
+        allocs = memory_ref.create_allocs(
+            metadata_ref=dummy_meta,
+            qkv_ref=qkv_ref,
+            b_ref=b_ref,
+            a_ref=a_ref,
+            out_ref=out_ref,
+            cfg=cfg,
+        )
+        declared_allocs_bytes = sum(
+            int(np.prod(a.window_ref.shape))
+            * jnp.dtype(a.window_ref.dtype).itemsize
+            for a in allocs
+            if a.window_ref is not None
+        )
+        scratch_shapes = cfg.get_scratch_shape_dict()
+        declared_scratch_bytes = sum(
+            int(np.prod(s.shape)) * 4
+            for s in scratch_shapes.values()
+            if s is not None
+        )
+        weights_bytes = (kernel_size + 1) * aligned_dim * 4 + (
+            tiling.align_to(n_v, num_lanes) * 2
+        ) * 4
+        total_declared = (
+            declared_allocs_bytes + declared_scratch_bytes + weights_bytes
+        )
+
+        vmem_declared = tiling.get_vmem_declared_bytes(
+            tile_b=cfg.seq_tile_size,
+            chunk_sz=cfg.chunk_size,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            act_out_bytes=2,
+            rec_state_bytes=4,
+            num_lanes=num_lanes,
+            conv_state_dim_size=aligned_dim,
+            is_decode=is_decode,
+            window_size=w_sz,
+            attention_mode=config.AttentionMode.GDN,
+            is_2d_bf16=True,
+            is_2d_bf16_out=is_2d_out,
+            num_sublanes=num_sublanes,
+        )
+        self.assertEqual(vmem_declared, total_declared)
+
+    # 32 MiB TPU budget: verify 2D bf16 tile selection stays within VMEM limit.
+    vmem_32m = 32 * 1024 * 1024
+    limit_32m = config.GDNConfig.get_vmem_limit_bytes(
+        1, vmem_capacity_bytes=vmem_32m
+    )
+    dim = 2 * 16 * d_k + 64 * d_v
+    decode_tile, mixed_tile = tiling.get_tile_sizes(
+        batch_size=256,
+        num_seqs=64,
+        padded_batch_size=256,
+        n_kq=16,
+        n_v=64,
+        d_k=d_k,
+        d_v=d_v,
+        kernel_size=kernel_size,
+        conv_state_dim_size=dim,
+        act_out_dtype=jnp.dtype(jnp.bfloat16),
+        recurrent_state_dtype=jnp.dtype(jnp.float32),
+        num_lanes=num_lanes,
+        decode_vmem_limit_bytes=limit_32m,
+        mixed_vmem_limit_bytes=limit_32m,
+        is_2d_bf16=True,
+        num_sublanes=num_sublanes,
+    )
+    decode_est = tiling.get_vmem_estimate_bytes(
+        tile_b=decode_tile,
+        chunk_sz=1,
+        n_kq=16,
+        n_v=64,
+        d_k=d_k,
+        d_v=d_v,
+        kernel_size=kernel_size,
+        act_out_bytes=2,
+        rec_state_bytes=4,
+        num_lanes=num_lanes,
+        conv_state_dim_size=dim,
+        is_decode=True,
+        is_2d_bf16=True,
+        num_sublanes=num_sublanes,
+    )
+    mixed_est = tiling.get_vmem_estimate_bytes(
+        tile_b=1,
+        chunk_sz=mixed_tile,
+        n_kq=16,
+        n_v=64,
+        d_k=d_k,
+        d_v=d_v,
+        kernel_size=kernel_size,
+        act_out_bytes=2,
+        rec_state_bytes=4,
+        num_lanes=num_lanes,
+        conv_state_dim_size=dim,
+        is_decode=False,
+        is_2d_bf16=True,
+        num_sublanes=num_sublanes,
+    )
+    self.assertLessEqual(decode_est, limit_32m)
+    self.assertLessEqual(mixed_est, limit_32m)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="single_seq_256", lengths=(256,)),
+      dict(testcase_name="middle_tiles_384", lengths=(384,)),
+      dict(testcase_name="partial_last_chunk_195", lengths=(195,)),
+      dict(testcase_name="short_tail_130", lengths=(130,)),
+      dict(
+          testcase_name="multi_seq_partial_and_short_tail", lengths=(195, 2)
+      ),
+  )
+  def test_head_tiled_gdn_prefill_parity(self, lengths):
+    n_kq, n_v, d_k, d_v, kernel_size = 16, 64, 128, 128, 4
+    num_tokens = sum(lengths)
+    num_seqs = len(lengths)
+    dim = 2 * n_kq * d_k + n_v * d_v
+    rng = jax.random.key(654 + num_tokens + num_seqs)
+    k1, k2, k3, k4, k5, k6, k7, k8, k9 = jax.random.split(rng, 9)
+    qkv = jax.random.normal(k1, (num_tokens, dim), dtype=jnp.bfloat16)
+    b = jax.random.normal(k2, (num_tokens, n_v), dtype=jnp.bfloat16)
+    a = jax.random.normal(k3, (num_tokens, n_v), dtype=jnp.bfloat16)
+    conv_weight = jax.random.normal(
+        k4, (dim, 1, kernel_size), dtype=jnp.bfloat16
+    )
+    conv_bias = jax.random.normal(k5, (dim,), dtype=jnp.bfloat16)
+    a_log = jax.random.normal(k6, (n_v,), dtype=jnp.float32)
+    dt_bias = jax.random.normal(k7, (n_v,), dtype=jnp.float32)
+    init_conv = jax.random.normal(
+        k8, (num_seqs + 1, kernel_size - 1, dim), dtype=jnp.float32
+    )
+    init_rec = jax.random.normal(
+        k9, (num_seqs + 1, n_v, d_k, d_v), dtype=jnp.bfloat16
+    )
+    q_loc = jnp.array(
+        np.concatenate([[0], np.cumsum(lengths)]), dtype=jnp.int32
+    )
+    state_indices = jnp.arange(1, num_seqs + 1, dtype=jnp.int32)
+    dist = jnp.array([0, num_seqs, num_seqs], dtype=jnp.int32)
+
+    for has_init, extra_ctx in ((False, 0), (True, 128)):
+      with self.subTest(has_initial_state=has_init):
+        seq_lens = jnp.array(
+            [length + extra_ctx for length in lengths], dtype=jnp.int32
+        )
+        (conv_ref, rec_ref), out_ref = gdn_attention_ref(
+            qkv=qkv,
+            b=b,
+            a=a,
+            conv_state=init_conv,
+            recurrent_state=init_rec,
+            conv_weight=conv_weight,
+            conv_bias=conv_bias,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            query_start_loc=q_loc,
+            state_indices=state_indices,
+            distribution=dist,
+            seq_lens=seq_lens,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+        )
+        (conv_out, rec_out), out = wrapper.fused_conv1d_gdn(
+            qkv=qkv,
+            b=b,
+            a=a,
+            states=(init_conv.copy(), init_rec.copy()),
+            conv_weight=conv_weight,
+            conv_bias=conv_bias,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            query_start_loc=q_loc,
+            state_indices=state_indices,
+            distribution=dist,
+            seq_lens=seq_lens,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+        )
+        np.testing.assert_allclose(out, out_ref, rtol=2e-2, atol=2e-2)
+        for seq_idx in range(num_seqs):
+          slot = seq_idx + 1
+          np.testing.assert_allclose(
+              conv_out[slot], conv_ref[slot], rtol=2e-2, atol=2e-2
+          )
+          np.testing.assert_allclose(
+              rec_out[slot], rec_ref[slot], rtol=3e-2, atol=3e-2
+          )
+
+  @staticmethod
+  def _lower_and_record_prefill_traces(
+      *,
+      n_kq: int,
+      n_v: int,
+      num_seqs: int,
+      act_dtype: jax.typing.DTypeLike,
+      chunk_size: int,
+  ) -> tuple[
+      list[tuple[bool, list[tuple[int, int]]]],
+      dict[bool, set[bool | None]],
+      dict[bool, set[bool | None]],
+  ]:
+    """Lowers `fused_conv1d_gdn` and records traced GDN compute groups and alignment."""
+    d_k, d_v, kernel_size, num_tokens = 128, 128, 4, 256
+    dim = 2 * n_kq * d_k + n_v * d_v
+    traced_kernels: list[tuple[bool, list[tuple[int, int]]]] = []
+    aligned_flags_by_2d_out: dict[bool, set[bool | None]] = {}
+    ba_aligned_by_2d_out: dict[bool, set[bool | None]] = {}
+    active_kernel_stack: list[tuple[bool, list[tuple[int, int]]]] = []
+
+    orig_inner = wrapper.inner_kernel
+    inner_sig = inspect.signature(orig_inner)
+    orig_ba = vmem_ldst.load_ba_as_large
+    orig_strip = vmem_ldst.load_2d_bf16_strip
+    orig_compute = compute_gdn.chunked_gdn_head_group_compute
+
+    def _trace_inner(*args, cfg, **kwargs):
+      if cfg.mode != config.GDNMode.PER_SEQ:
+        return orig_inner(*args, cfg=cfg, **kwargs)
+      out_slot_ref = inner_sig.bind(*args, cfg=cfg, **kwargs).arguments[
+          "out_slot_ref"
+      ]
+      # 2D bfloat16 output uses a 3D buffer [seq, chunk, cols] instead of 4D.
+      uses_2d_bf16_out = (
+          out_slot_ref.ndim == 3 and out_slot_ref.dtype == jnp.bfloat16
+      )
+      record = (uses_2d_bf16_out, [])
+      traced_kernels.append(record)
+      active_kernel_stack.append(record)
+      try:
+        return orig_inner(*args, cfg=cfg, **kwargs)
+      finally:
+        active_kernel_stack.pop()
+
+    in_ba_load = False
+
+    def _record_ba_load(*args, aligned=None, **kwargs):
+      nonlocal in_ba_load
+      # Record only top-level calls from `inner_kernel`, not `load_ba_as_large`
+      # recursing inside its own `aligned is None` branch.
+      if active_kernel_stack and not in_ba_load:
+        uses_2d_bf16_out = active_kernel_stack[-1][0]
+        ba_aligned_by_2d_out.setdefault(uses_2d_bf16_out, set()).add(aligned)
+      was_in_ba_load = in_ba_load
+      in_ba_load = True
+      try:
+        return orig_ba(*args, aligned=aligned, **kwargs)
+      finally:
+        in_ba_load = was_in_ba_load
+
+    def _record_strip_load(*args, aligned=None, **kwargs):
+      if active_kernel_stack:
+        uses_2d_bf16_out = active_kernel_stack[-1][0]
+        aligned_flags_by_2d_out.setdefault(uses_2d_bf16_out, set()).add(aligned)
+      return orig_strip(*args, aligned=aligned, **kwargs)
+
+    def _record_group_compute(*args, **kwargs):
+      if active_kernel_stack:
+        active_kernel_stack[-1][1].append(
+            (kwargs["head_start"], kwargs["head_end"])
+        )
+      return orig_compute(*args, **kwargs)
+
+    jax.clear_caches()
+    with (
+        mock.patch.object(wrapper, "inner_kernel", _trace_inner),
+        mock.patch.object(vmem_ldst, "load_ba_as_large", _record_ba_load),
+        mock.patch.object(vmem_ldst, "load_2d_bf16_strip", _record_strip_load),
+        mock.patch.object(
+            compute_gdn,
+            "chunked_gdn_head_group_compute",
+            _record_group_compute,
+        ),
+    ):
+      wrapper.fused_conv1d_gdn.lower(
+          qkv=jax.ShapeDtypeStruct((num_tokens, dim), act_dtype),
+          b=jax.ShapeDtypeStruct((num_tokens, n_v), act_dtype),
+          a=jax.ShapeDtypeStruct((num_tokens, n_v), act_dtype),
+          states=(
+              jax.ShapeDtypeStruct(
+                  (num_seqs + 1, kernel_size - 1, dim), jnp.float32
+              ),
+              jax.ShapeDtypeStruct((num_seqs + 1, n_v, d_k, d_v), jnp.bfloat16),
+          ),
+          conv_weight=jax.ShapeDtypeStruct((dim, 1, kernel_size), jnp.bfloat16),
+          conv_bias=jax.ShapeDtypeStruct((dim,), jnp.bfloat16),
+          a_log=jax.ShapeDtypeStruct((n_v,), jnp.float32),
+          dt_bias=jax.ShapeDtypeStruct((n_v,), jnp.float32),
+          query_start_loc=jax.ShapeDtypeStruct((num_seqs + 1,), jnp.int32),
+          state_indices=jax.ShapeDtypeStruct((num_seqs,), jnp.int32),
+          distribution=jax.ShapeDtypeStruct((3,), jnp.int32),
+          seq_lens=jax.ShapeDtypeStruct((num_seqs,), jnp.int32),
+          zero_initialize_out=False,
+          n_kq=n_kq,
+          n_v=n_v,
+          d_k=d_k,
+          d_v=d_v,
+          kernel_size=kernel_size,
+          mixed_tile_size=chunk_size,
+      )
+    return traced_kernels, aligned_flags_by_2d_out, ba_aligned_by_2d_out
+
+  def test_head_tiled_gdn_prefill_dispatches_two_groups(self):
+    """Checks traced GDN compute counts so loops are not over-duplicated."""
+    max_two_copy_head_tokens = (
+        tiling.HEAD_TILE_SIZE * pltpu.get_tpu_info().num_lanes
+    )
+    cases = (
+        (16, 64, 1, jnp.bfloat16, 128, [(0, 32), (32, 64)]),
+        (16, 64, 2, jnp.bfloat16, 128, [(0, 32), (32, 64)]),
+        (16, 64, 2, jnp.bfloat16, 64, [(0, 32), (32, 64)]),
+        (16, 64, 2, jnp.float32, 64, [(0, 32), (32, 64)]),
+        (8, 32, 1, jnp.bfloat16, 128, [(0, 32)]),
+    )
+    for n_kq, n_v, num_seqs, act_dtype, chunk_size, expected_groups in cases:
+      with self.subTest(
+          n_kq=n_kq,
+          n_v=n_v,
+          num_seqs=num_seqs,
+          act_dtype=act_dtype,
+          chunk_size=chunk_size,
+      ):
+        traced_kernels, aligned_flags_by_2d_out, ba_aligned_by_2d_out = (
+            self._lower_and_record_prefill_traces(
+                n_kq=n_kq,
+                n_v=n_v,
+                num_seqs=num_seqs,
+                act_dtype=act_dtype,
+                chunk_size=chunk_size,
+            )
+        )
+        self.assertNotEmpty(traced_kernels)
+        expected_2d_out_flags = (
+            {False, True}
+            if num_seqs == 1 and act_dtype == jnp.bfloat16
+            else {False}
+        )
+        self.assertEqual({u for u, _ in traced_kernels}, expected_2d_out_flags)
+        for uses_2d_bf16_out, traced_groups in traced_kernels:
+          expects_two_copies = (
+              act_dtype == jnp.bfloat16
+              and not uses_2d_bf16_out
+              and n_v * chunk_size <= max_two_copy_head_tokens
+          )
+          expected_copies = 2 if expects_two_copies else 1
+          self.assertEqual(traced_groups, expected_groups * expected_copies)
+        self.assertEqual(ba_aligned_by_2d_out.get(False), {None})
+        if act_dtype == jnp.bfloat16:
+          self.assertEqual(aligned_flags_by_2d_out.get(False), {True, False})
+        if num_seqs == 1 and act_dtype == jnp.bfloat16:
+          self.assertEqual(aligned_flags_by_2d_out.get(True), {True})
+          self.assertEqual(ba_aligned_by_2d_out.get(True), {True})
+
+  def _assert_head_tiled_64_head_prefill_matches_ref(
+      self, *, act_dtype: jax.typing.DTypeLike, batch_size: int
+  ):
+    n_kq, n_v, d_k, d_v, kernel_size = 16, 64, 128, 128, 4
+    dim = 2 * n_kq * d_k + n_v * d_v
+    rng = jax.random.key(123)
+    k1, k2, k3, k4, k5, k6, k7, k8, k9 = jax.random.split(rng, 9)
+    init_conv = jax.random.normal(
+        k8, (2, kernel_size - 1, dim), dtype=jnp.float32
+    )
+    init_rec = jax.random.normal(k9, (2, n_v, d_k, d_v), dtype=jnp.float32)
+    common = dict(
+        qkv=jax.random.normal(k1, (batch_size, dim), dtype=act_dtype),
+        b=jax.random.normal(k2, (batch_size, n_v), dtype=act_dtype),
+        a=jax.random.normal(k3, (batch_size, n_v), dtype=act_dtype),
+        conv_weight=jax.random.normal(
+            k4, (dim, 1, kernel_size), dtype=act_dtype
+        ),
+        conv_bias=jax.random.normal(k5, (dim,), dtype=act_dtype),
+        a_log=jax.random.normal(k6, (n_v,), dtype=jnp.float32),
+        dt_bias=jax.random.normal(k7, (n_v,), dtype=jnp.float32),
+        query_start_loc=jnp.array([0, batch_size], dtype=jnp.int32),
+        state_indices=jnp.array([1], dtype=jnp.int32),
+        distribution=jnp.array([0, 1, 1], dtype=jnp.int32),
+        seq_lens=jnp.array([batch_size], dtype=jnp.int32),
+        n_kq=n_kq,
+        n_v=n_v,
+        d_k=d_k,
+        d_v=d_v,
+        kernel_size=kernel_size,
+    )
+    (conv_ref, rec_ref), out_ref = gdn_attention_ref(
+        conv_state=init_conv, recurrent_state=init_rec, **common
+    )
+    (conv_out, rec_out), out = wrapper.fused_conv1d_gdn(
+        states=(init_conv.copy(), init_rec.copy()),
+        **common,
+    )
+    self.assertEqual(out.dtype, act_dtype)
+    np.testing.assert_allclose(out, out_ref, rtol=3e-2, atol=3e-2)
+    np.testing.assert_allclose(conv_out[1], conv_ref[1], rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(rec_out[1], rec_ref[1], rtol=3e-2, atol=3e-2)
+
+  def test_head_tiled_gdn_with_2d_bf16_out(self):
+    self._assert_head_tiled_64_head_prefill_matches_ref(
+        act_dtype=jnp.bfloat16, batch_size=256
+    )
+
+  def test_head_tiled_gdn_float32_64_heads_fits_chunk_64(self):
+    self._assert_head_tiled_64_head_prefill_matches_ref(
+        act_dtype=jnp.float32, batch_size=64
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="single_chunk_start8_zero_init_true",
+          batch_size=32,
+          query_start_loc=(8, 32),
+          distribution=(0, 0, 1),
+          seq_lens=(24,),
+          zero_initialize_out=True,
+      ),
+      dict(
+          testcase_name="single_chunk_start8_zero_init_false",
+          batch_size=32,
+          query_start_loc=(8, 32),
+          distribution=(0, 0, 1),
+          seq_lens=(24,),
+          zero_initialize_out=False,
+      ),
+      dict(
+          testcase_name="single_chunk_start3_zero_init_true",
+          batch_size=32,
+          query_start_loc=(3, 27),
+          distribution=(0, 0, 1),
+          seq_lens=(24,),
+          zero_initialize_out=True,
+      ),
+      dict(
+          testcase_name="single_chunk_start3_zero_init_false",
+          batch_size=32,
+          query_start_loc=(3, 27),
+          distribution=(0, 0, 1),
+          seq_lens=(24,),
+          zero_initialize_out=False,
+      ),
+      dict(
+          testcase_name="multi_chunk_start3_zero_init_true",
+          batch_size=272,
+          query_start_loc=(3, 260),
+          distribution=(0, 0, 1),
+          seq_lens=(257,),
+          zero_initialize_out=True,
+      ),
+      dict(
+          testcase_name="multi_chunk_start3_zero_init_false",
+          batch_size=272,
+          query_start_loc=(3, 260),
+          distribution=(0, 0, 1),
+          seq_lens=(257,),
+          zero_initialize_out=False,
+      ),
+      dict(
+          testcase_name="aligned_start16_unaligned_tail_zero_init_true",
+          batch_size=160,
+          query_start_loc=(16, 146),
+          distribution=(0, 0, 1),
+          seq_lens=(130,),
+          zero_initialize_out=True,
+      ),
+      dict(
+          testcase_name="aligned_start16_unaligned_tail_zero_init_false",
+          batch_size=160,
+          query_start_loc=(16, 146),
+          distribution=(0, 0, 1),
+          seq_lens=(130,),
+          zero_initialize_out=False,
+      ),
+      dict(
+          testcase_name="single_seq_batched_start3_zero_init_true",
+          batch_size=16,
+          query_start_loc=(3, 4),
+          distribution=(1, 1, 1),
+          seq_lens=(10,),
+          zero_initialize_out=True,
+      ),
+  )
+  def test_2d_bf16_single_seq_unaligned_query_start_loc(
+      self,
+      batch_size,
+      query_start_loc,
+      distribution,
+      seq_lens,
+      zero_initialize_out,
+  ):
+    init_conv, init_rec, base_kwargs = self._make_base_inputs(
+        batch_size=batch_size, num_seqs=1
+    )
+    query_start_loc_arr = jnp.array(query_start_loc, dtype=jnp.int32)
+    distribution_arr = jnp.array(distribution, dtype=jnp.int32)
+    seq_lens_arr = jnp.array(seq_lens, dtype=jnp.int32)
+
+    (conv_ref, rec_ref), out_ref = gdn_attention_ref(
+        conv_state=init_conv,
+        recurrent_state=init_rec,
+        query_start_loc=query_start_loc_arr,
+        distribution=distribution_arr,
+        seq_lens=seq_lens_arr,
+        **base_kwargs,
+    )
+    (conv_out, rec_out), out = wrapper.fused_conv1d_gdn(
+        states=(init_conv.copy(), init_rec.copy()),
+        query_start_loc=query_start_loc_arr,
+        distribution=distribution_arr,
+        seq_lens=seq_lens_arr,
+        zero_initialize_out=zero_initialize_out,
+        **base_kwargs,
+    )
+
+    start, end = query_start_loc
+    self.assertEqual(out.dtype, jnp.bfloat16)
+    np.testing.assert_allclose(
+        out[start:end], out_ref[start:end], rtol=2e-2, atol=2e-2
+    )
+    if zero_initialize_out:
+      if start > 0:
+        np.testing.assert_array_equal(
+            out[:start], jnp.zeros_like(out[:start])
+        )
+      if end < batch_size:
+        np.testing.assert_array_equal(out[end:], jnp.zeros_like(out[end:]))
+    np.testing.assert_allclose(conv_out[1], conv_ref[1], rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(rec_out[1], rec_ref[1], rtol=3e-2, atol=3e-2)
+    np.testing.assert_array_equal(conv_out[0], init_conv[0])
+    np.testing.assert_array_equal(rec_out[0], init_rec[0])
+
+  @staticmethod
+  def _record_pallas_call(observed, fn, *, out_shape, in_specs, **kwargs):
+    del fn, kwargs
+    observed.setdefault("pallas_calls", []).append(
+        (out_shape[0].shape, in_specs[5] is not None)
+    )
+    return lambda *_args: (
+        jnp.zeros(out_shape[0].shape, out_shape[0].dtype),
+        out_shape[1],
+    )
+
+  @staticmethod
+  def _record_cond(observed, pred, true_fun, false_fun, *operands):
+    observed["cond_calls"] = observed.get("cond_calls", 0) + 1
+    observed["cond_pred"] = bool(pred)
+    return (true_fun if bool(pred) else false_fun)(*operands)
+
+  @staticmethod
+  def _forbid_switch(*_args, **_kwargs):
+    raise AssertionError("jax.lax.switch should not be called")
+
+  def test_2d_bf16_single_seq_dispatch_selects_expected_out_layout(self):
+    sub_align = pltpu.get_tpu_info().num_sublanes * 2
+    cases = (
+        (
+            "full_batch_zero_init_true",
+            max(32, sub_align),
+            (0, max(32, sub_align)),
+            (0, 0, 1),
+            (max(32, sub_align),),
+            True,
+            1,
+            True,
+            2,
+            1,
+            True,
+        ),
+        (
+            "aligned_nonzero_zero_init_true",
+            128 + sub_align + 16,
+            (sub_align, 128 + sub_align + 2),
+            (0, 0, 1),
+            (130,),
+            True,
+            1,
+            True,
+            2,
+            1,
+            True,
+        ),
+        (
+            "unaligned_zero_init_true",
+            max(32, sub_align),
+            (3, 27),
+            (0, 0, 1),
+            (24,),
+            True,
+            1,
+            False,
+            3,
+            2,
+            True,
+        ),
+        (
+            "batched_unaligned_zero_init_true",
+            max(32, sub_align),
+            (3, 4),
+            (1, 1, 1),
+            (10,),
+            True,
+            1,
+            False,
+            3,
+            2,
+            True,
+        ),
+        (
+            "batched_aligned_zero_init_true",
+            max(32, sub_align),
+            (0, 1),
+            (1, 1, 1),
+            (10,),
+            True,
+            1,
+            False,
+            3,
+            2,
+            True,
+        ),
+        (
+            "aligned_nonzero_zero_init_false",
+            128 + sub_align + 16,
+            (sub_align, 128 + sub_align + 2),
+            (0, 0, 1),
+            (130,),
+            False,
+            1,
+            True,
+            2,
+            1,
+            False,
+        ),
+        (
+            "unaligned_zero_init_false",
+            max(32, sub_align),
+            (3, 27),
+            (0, 0, 1),
+            (24,),
+            False,
+            1,
+            False,
+            3,
+            2,
+            False,
+        ),
+        (
+            "multi_seq_no_cond_or_switch",
+            max(32, sub_align),
+            (0, 16, max(32, sub_align)),
+            (0, 2, 2),
+            (16, 16),
+            True,
+            0,
+            None,
+            3,
+            2,
+            True,
+        ),
+    )
+    for (
+        name,
+        batch_size,
+        query_start_loc,
+        distribution,
+        seq_lens,
+        zero_initialize_out,
+        expected_cond_calls,
+        expected_pred,
+        expected_out_ndim,
+        expected_pallas_calls,
+        expected_first_zero_init,
+    ) in cases:
+      with self.subTest(case=name):
+        init_conv, init_rec, base_kwargs = self._make_base_inputs(
+            batch_size=batch_size, num_seqs=len(seq_lens)
+        )
+        observed = {}
+        fake_pallas = functools.partial(self._record_pallas_call, observed)
+        fake_cond = functools.partial(self._record_cond, observed)
+
+        with (
+            jax.disable_jit(),
+            mock.patch.object(wrapper.pl, "pallas_call", fake_pallas),
+            mock.patch.object(jax.lax, "cond", fake_cond),
+            mock.patch.object(jax.lax, "switch", self._forbid_switch),
+        ):
+          wrapper.fused_conv1d_gdn(
+              states=(init_conv.copy(), init_rec.copy()),
+              query_start_loc=jnp.array(query_start_loc, dtype=jnp.int32),
+              distribution=jnp.array(distribution, dtype=jnp.int32),
+              seq_lens=jnp.array(seq_lens, dtype=jnp.int32),
+              zero_initialize_out=zero_initialize_out,
+              **base_kwargs,
+          )
+
+        self.assertEqual(observed.get("cond_calls", 0), expected_cond_calls)
+        self.assertEqual(observed.get("cond_pred"), expected_pred)
+        pallas_calls = observed["pallas_calls"]
+        self.assertLen(pallas_calls, expected_pallas_calls)
+        for out_shape, _ in pallas_calls:
+          self.assertLen(out_shape, expected_out_ndim)
+        self.assertEqual(pallas_calls[0][1], expected_first_zero_init)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="pure_prefill_2d_out",
+          batch_size=128,
+          query_start_loc=(0, 128),
+          distribution=(0, 1, 1),
+          seq_lens=(128,),
+      ),
+      dict(
+          testcase_name="multi_seq_prefill_unaligned_starts",
+          batch_size=160,
+          query_start_loc=(0, 19, 85, 160),
+          distribution=(0, 3, 3),
+          seq_lens=(19, 66, 75),
+      ),
+      dict(
+          testcase_name="batched_decode_ge_16",
+          batch_size=32,
+          query_start_loc=tuple(range(21)),
+          distribution=(20, 20, 20),
+          seq_lens=(10,) * 20,
+      ),
+      dict(
+          testcase_name="mixed_decode_and_prefill",
+          batch_size=160,
+          query_start_loc=(0, 1, 2, 3, 4, 37, 160),
+          distribution=(4, 6, 6),
+          seq_lens=(10, 10, 10, 10, 33, 123),
+          mixed_tile_size=None,
+      ),
+      dict(
+          testcase_name="prefill_2d_bf16_compact_chunk8",
+          batch_size=32,
+          query_start_loc=(0, 5, 32),
+          distribution=(0, 2, 2),
+          seq_lens=(5, 27),
+          mixed_tile_size=8,
+      ),
+  )
+  def test_2d_bf16_e2e_matrix(
+      self,
+      batch_size,
+      query_start_loc,
+      distribution,
+      seq_lens,
+      mixed_tile_size=None,
+  ):
+    tpu_info = pltpu.get_tpu_info()
+    num_seqs = len(seq_lens)
+    init_conv, init_rec, base_kwargs = self._make_base_inputs(
+        batch_size=batch_size, num_seqs=num_seqs
+    )
+    self.assertTrue(
+        tiling.can_use_2d_bf16(
+            base_kwargs["qkv"].dtype,
+            batch_size,
+            base_kwargs["qkv"].shape[1],
+            base_kwargs["d_k"],
+            base_kwargs["d_v"],
+            num_sublanes=tpu_info.num_sublanes,
+            num_lanes=tpu_info.num_lanes,
+        )
+    )
+    query_start_loc_arr = jnp.array(query_start_loc, dtype=jnp.int32)
+    distribution_arr = jnp.array(distribution, dtype=jnp.int32)
+    seq_lens_arr = jnp.array(seq_lens, dtype=jnp.int32)
+
+    (conv_ref, rec_ref), out_ref = gdn_attention_ref(
+        conv_state=init_conv,
+        recurrent_state=init_rec,
+        query_start_loc=query_start_loc_arr,
+        distribution=distribution_arr,
+        seq_lens=seq_lens_arr,
+        **base_kwargs,
+    )
+    (conv_out, rec_out), out = wrapper.fused_conv1d_gdn(
+        states=(init_conv.copy(), init_rec.copy()),
+        query_start_loc=query_start_loc_arr,
+        distribution=distribution_arr,
+        seq_lens=seq_lens_arr,
+        mixed_tile_size=mixed_tile_size,
+        **base_kwargs,
+    )
+    num_active = distribution[2]
+    active_tokens = query_start_loc[num_active]
+    self.assertEqual(out.dtype, jnp.bfloat16)
+    np.testing.assert_allclose(
+        out[:active_tokens], out_ref[:active_tokens], rtol=2e-2, atol=2e-2
+    )
+    for seq_idx in range(num_active):
+      slot = seq_idx + 1
+      np.testing.assert_allclose(
+          conv_out[slot], conv_ref[slot], rtol=2e-2, atol=2e-2
+      )
+      np.testing.assert_allclose(
+          rec_out[slot], rec_ref[slot], rtol=3e-2, atol=3e-2
+      )
 
 
 if __name__ == "__main__":

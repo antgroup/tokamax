@@ -12,7 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Manual 3-input / 2-output VMEM buffering pipeline loop for Batched RPA."""
+"""Manual 3-input / 2-output VMEM buffering pipeline loop for Batched RPA.
+
+In attention over Q tiles x K tiles, most steps are fully visible interior
+tiles rather than boundary tiles:
+
+        K0         K1         K2         K3
+Q0   [boundary]
+Q1   [interior] [boundary]
+Q2   [interior] [interior] [boundary]
+Q3   [interior] [interior] [interior] [boundary]
+
+- Interior: every lane attends to all keys (no mask), writes no KV cache, and
+  commits no output.
+- Boundary: any lane needs masking (causal diagonal, sliding window, partial KV
+  tail, page bitmask), KV stitch/writeback, or final output commit.
+"""
 
 from collections.abc import Callable
 from typing import Any
@@ -37,7 +52,9 @@ def run_manual_triple_buffer(
     o_bref: memory_ref.BypassRef,
     kv_bref: memory_ref.BypassRef,
     lse_bref: memory_ref.BypassRef | None = None,
+    page_bitmask_bref: memory_ref.BypassRef | None = None,
     *,
+    is_interior_step: Callable[[Any], Any] = lambda _: False,
     init_slot_fn: Callable[[int], None] | None = None,
     post_init_fn: Callable[[], None] | None = None,
 ) -> None:
@@ -54,12 +71,17 @@ def run_manual_triple_buffer(
 
   Args:
     total_steps: Total number of pipeline steps to execute.
-    compute_fn: Callable of the per-step kernel body.
+    compute_fn: Per-step kernel body. Receives `is_interior=True` on interior
+      steps and `is_interior=False` on boundary steps.
     q_bref: Fetch-only ref for Q blocks.
     o_bref: Writeback-only ref for attention output.
     kv_bref: Input/output ref for KV cache.
     lse_bref: Optional writeback-only ref for log-sum-exp values, or `None` when
       LSE output is disabled.
+    page_bitmask_bref: Optional fetch-only ref for page bitmasks, rotated with
+      the Q and KV input slots, or `None` when page bitmasking is disabled.
+    is_interior_step: Predicate `step -> bool` selecting `run_interior` for
+      interior steps and `run_boundary` for boundary steps.
     init_slot_fn: Optional callback `init_slot_fn(slot)` invoked right before
       the prologue `copy_in` of input slot `slot` (`slot` in `{0, 1}`), so slot
       1 initialization overlaps with slot 0's prologue DMAs.
@@ -73,7 +95,10 @@ def run_manual_triple_buffer(
   if lse_bref is not None:
     assert lse_bref.out_buffer_count == out_slots
 
-  for bref in (q_bref, kv_bref, o_bref, lse_bref):
+  if page_bitmask_bref is not None:
+    assert page_bitmask_bref.in_buffer_count == in_slots
+
+  for bref in (q_bref, kv_bref, o_bref, lse_bref, page_bitmask_bref):
     if bref is not None:
       bref.open()
 
@@ -83,6 +108,8 @@ def run_manual_triple_buffer(
         init_slot_fn(slot)
       q_bref.copy_in(slot, slot, total_steps)
       kv_bref.copy_in(slot, slot, total_steps)
+      if page_bitmask_bref is not None:
+        page_bitmask_bref.copy_in(slot, slot, total_steps)
     if post_init_fn is not None:
       post_init_fn()
 
@@ -96,36 +123,52 @@ def run_manual_triple_buffer(
     with jax.named_scope("wait_in_q_kv"):
       q_bref.wait_in(step, comp_slot, total_steps)
       kv_bref.wait_in(step, comp_slot, total_steps)
+      if page_bitmask_bref is not None:
+        page_bitmask_bref.wait_in(step, comp_slot, total_steps)
 
     with jax.named_scope("wait_out_o"):
       o_bref.wait_out(step - 2, wait_out_slot, total_steps)
       if lse_bref is not None:
         lse_bref.wait_out(step - 2, wait_out_slot, total_steps)
 
-    with jax.named_scope("ep_run_kernel"):
+    def start_next_fetch():
+      q_bref.copy_in(step + 2, comm_slot, total_steps)
+      kv_bref.copy_in(step + 2, comm_slot, total_steps)
+      if page_bitmask_bref is not None:
+        page_bitmask_bref.copy_in(step + 2, comm_slot, total_steps)
 
-      def start_next_fetch():
-        q_bref.copy_in(step + 2, comm_slot, total_steps)
-        kv_bref.copy_in(step + 2, comm_slot, total_steps)
+    def run_interior():
+      with jax.named_scope("ep_run_interior_kernel"):
+        compute_fn(
+            step,
+            comp_slot,
+            total_steps,
+            out_slot=out_slot,
+            start_next_fetch=start_next_fetch,
+            start_kv_writeback=lambda: None,
+            is_interior=True,
+        )
 
-      def start_kv_writeback():
-        kv_bref.copy_out(step, comp_slot, total_steps)
+    def run_boundary():
+      with jax.named_scope("ep_run_kernel"):
+        compute_fn(
+            step,
+            comp_slot,
+            total_steps,
+            out_slot=out_slot,
+            start_next_fetch=start_next_fetch,
+            start_kv_writeback=lambda: kv_bref.copy_out(
+                step, comp_slot, total_steps
+            ),
+            is_interior=False,
+        )
+        with jax.named_scope("wait_out_kv"):
+          kv_bref.wait_out(step, comp_slot, total_steps)
+        o_bref.copy_out(step, out_slot, total_steps)
+        if lse_bref is not None:
+          lse_bref.copy_out(step, out_slot, total_steps)
 
-      compute_fn(
-          step,
-          comp_slot,
-          total_steps,
-          out_slot=out_slot,
-          start_next_fetch=start_next_fetch,
-          start_kv_writeback=start_kv_writeback,
-      )
-
-      with jax.named_scope("wait_out_kv"):
-        kv_bref.wait_out(step, comp_slot, total_steps)
-
-      o_bref.copy_out(step, out_slot, total_steps)
-      if lse_bref is not None:
-        lse_bref.copy_out(step, out_slot, total_steps)
+    jax.lax.cond(is_interior_step(step), run_interior, run_boundary)
 
   with jax.named_scope("epilogue"):
     last_two = total_steps - 2
@@ -137,6 +180,6 @@ def run_manual_triple_buffer(
     if lse_bref is not None:
       lse_bref.wait_out(last_one, _rem(last_one, out_slots), total_steps)
 
-  for bref in (q_bref, kv_bref, o_bref, lse_bref):
+  for bref in (q_bref, kv_bref, o_bref, lse_bref, page_bitmask_bref):
     if bref is not None:
       bref.close()

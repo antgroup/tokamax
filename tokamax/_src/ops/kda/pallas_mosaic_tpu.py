@@ -14,6 +14,7 @@
 # ==============================================================================
 """Experimental Pallas/Mosaic TPU implementation of Kimi Delta Attention."""
 
+import contextlib
 import dataclasses
 from typing import Annotated, Any, ClassVar
 
@@ -117,6 +118,8 @@ class Config:
   # Static packed-input contract avoids allocating an interleaved-label fallback.
   compact_sorted_segments: bool = False
   single_kernel_fwd: bool | None = None
+  # Forward-only packed KDA prefill. Training and CP are unsupported.
+  native_inference: bool = False
 
 
 def _resolve_safe_gate(
@@ -246,7 +249,15 @@ def _call_with_selective_checkpoint_vjp(
   ):
     raise NotImplementedError("This op does not support symbolic shapes.")
   ba = op_self.bind(*args, return_residuals=False, **kwargs)
-  if not (op_self.bypass_device_check or op.config_lib.cross_compile.value):
+  propagate_bypass = (
+      op_self.bypass_device_check or op.is_bypass_device_check_enabled()
+  )
+  bypass_ctx = (
+      op.bypass_device_check_context
+      if propagate_bypass
+      else contextlib.nullcontext
+  )
+  if not (propagate_bypass or op.config_lib.cross_compile.value):
     devices = op.infer_devices(ba) or {op.backend.get_default_device()}
     for device in devices:
       if not op_self.supported_on(device):
@@ -279,13 +290,17 @@ def _call_with_selective_checkpoint_vjp(
   def f(*arrs: jax.Array) -> base.Output:
     call_args, call_kwargs = unflatten_inputs(arrs)
     call_kwargs["return_residuals"] = False
-    with op._tokamax_metadata(_metadata_json(call_args, call_kwargs)):  # pylint: disable=protected-access
+    # pylint: disable-next=protected-access
+    meta_ctx = op._tokamax_metadata(_metadata_json(call_args, call_kwargs))
+    with meta_ctx, bypass_ctx():
       return op_self._fwd(*call_args, config=config, **call_kwargs)[0]  # pylint: disable=protected-access
 
   def fwd(*arrs: jax.Array):
     call_args, call_kwargs = unflatten_inputs(arrs)
     call_kwargs["return_residuals"] = True
-    with op._tokamax_metadata(_metadata_json(call_args, call_kwargs)):  # pylint: disable=protected-access
+    # pylint: disable-next=protected-access
+    meta_ctx = op._tokamax_metadata(_metadata_json(call_args, call_kwargs))
+    with meta_ctx, bypass_ctx():
       out, res = op_self._fwd(*call_args, config=config, **call_kwargs)  # pylint: disable=protected-access
     return out, op.Residuals(call_args, call_kwargs, out, res)
 
@@ -293,9 +308,16 @@ def _call_with_selective_checkpoint_vjp(
     call_args = full_res.args
     call_kwargs = dict(full_res.kwargs)
     call_kwargs.pop("return_residuals", None)
-    grads = op_self.vjp(
-        full_res.residuals, full_res.out, dout, *call_args, **call_kwargs
-    )
+    if op_self.autotuning_cache_miss_fallback is not None:
+      fallback_ctx = op.config_lib.autotuning_cache_miss_fallback(
+          op_self.autotuning_cache_miss_fallback
+      )
+    else:
+      fallback_ctx = contextlib.nullcontext()
+    with fallback_ctx, bypass_ctx():
+      grads = op_self.vjp(
+          full_res.residuals, full_res.out, dout, *call_args, **call_kwargs
+      )
     grads_ba = ba.signature.bind_partial(**grads)
     in_args = ba.signature.bind_partial(*call_args, **call_kwargs).arguments
     for k_name, v_val in in_args.items():
@@ -697,6 +719,17 @@ class PallasMosaicTpuKimiDeltaAttention(base.KimiDeltaAttention[Config, Any]):
       )
       for mb in cs_mbs:
         configs.add(Config(chunk_size=cs, mini_batch=mb))
+    if (segment_ids is not None and stateless and not cp_enabled
+        and req_cs in (None, 64) and q_shaped and isinstance(seq_len, int)
+        and seq_len % 64 == 0 and per_channel_gate
+        and all(getattr(args.get(name), "dtype", None) == jnp.bfloat16
+                for name in ("query", "key", "value", "gate", "beta"))
+        and getattr(segment_ids, "dtype", None) == jnp.int32
+        and q.shape[0] == v.shape[0]
+        and args.get("use_qk_l2norm") and args.get("use_gate_in_kernel")
+        and not args.get("use_conv1d_in_kernel") and not args.get("return_residuals")
+        and args.get("lower_bound") is not None and -5 <= args["lower_bound"] < 0):
+      configs.add(Config(native_inference=True))
     return configs
 
   @override
@@ -991,11 +1024,33 @@ class PallasMosaicTpuKimiDeltaAttention(base.KimiDeltaAttention[Config, Any]):
       arguments = locals().copy()
       arguments.pop("self")
       arguments.pop("config")
+    else:
+      arguments = None
     if chunk_size is not None:
       _check_chunk_size_support(chunk_size, per_channel_gate=per_channel_gate)
     effective_chunk_size = (
         chunk_size if chunk_size is not None else config.chunk_size
     )
+    if config.native_inference:
+      if (return_residuals or use_conv1d_in_kernel or not per_channel_gate
+          or segment_ids is None or query.shape[0] != value.shape[0]
+          or config.two_pass_bf16 or effective_chunk_size != 64
+          or (context_parallel_metadata is not None and context_parallel_metadata.is_cp_enabled)):
+        raise NotImplementedError("Native KDA inference requires local, forward-only packed MHA")
+      from tokamax._src.ops.kda import inference
+      try:
+        output, state = inference._compatible_inference(
+            *(x.transpose(1, 2, 0, 3) for x in (query, key, value, gate)),
+            beta.transpose(1, 2, 0), segment_ids=segment_ids,
+            initial_state=initial_state, output_final_state=output_final_state,
+            a_log=a_log, delta_time_bias=delta_time_bias, scale=scale,
+            max_num_segments=max_num_segments, lower_bound=lower_bound,
+            safe_gate=config.safe_gate is not False, use_gate_in_kernel=use_gate_in_kernel,
+            use_qk_l2norm_in_kernel=use_qk_l2norm, mini_batch=config.mini_batch,
+        )
+      except ValueError as exc:
+        raise NotImplementedError(str(exc)) from exc
+      return (output.transpose(2, 0, 1, 3), state), None
     safe_gate = _resolve_safe_gate(
         config,
         use_gate_in_kernel=use_gate_in_kernel,
@@ -1063,7 +1118,7 @@ class PallasMosaicTpuKimiDeltaAttention(base.KimiDeltaAttention[Config, Any]):
           max_num_segments=max_num_segments,
       )
 
-    if config.canonicalize_packed_inputs and segment_ids is not None:
+    if arguments is not None:
       return packing.invoke(self, config, arguments)
 
     use_packed_inputs = (
@@ -1128,6 +1183,8 @@ class PallasMosaicTpuKimiDeltaAttention(base.KimiDeltaAttention[Config, Any]):
     if use_packed_inputs and prepared.cu_seqlens is not None:
       packed_q = prepared.packed_q if use_qk_l2norm else query
       packed_k = prepared.packed_k if use_qk_l2norm else key
+      if packed_q is None or packed_k is None:
+        raise ValueError("Packed forward requires normalized q and k arrays.")
       packed_inputs = (packed_q, packed_k, value, gate, beta)
 
     inverse_order = None if _packing_order is None else _packing_order[1]

@@ -254,6 +254,105 @@ class PallasMosaicTpuFusedMoeTest(parameterized.TestCase):
     )
     torch.testing.assert_close(out_compiled, out_expected)
 
+  @parameterized.named_parameters(
+      dict(testcase_name="sharded_plan", sharded_plan=True),
+      dict(testcase_name="replicated_plan", sharded_plan=False),
+  )
+  def test_slab_scatter_sc_matches_default_config(self, sharded_plan):
+    if jax.default_backend() != "tpu":
+      self.skipTest("This op only works on TPU.")
+
+    x, w1, w2, gating = self._generate_inputs()
+    op_pallas = torch_pallas_mosaic_tpu.PallasMosaicTpuFusedMoe
+    common = dict(capacity=128, block=128, ragged_stride=1280)
+    scatter_config = torch_pallas_mosaic_tpu.Config(
+        sharded_plan=sharded_plan, slab_scatter="scatter", **common
+    )
+    sc_config = torch_pallas_mosaic_tpu.Config(
+        sharded_plan=sharded_plan, slab_scatter="sc", **common
+    )
+    kwargs = dict(
+        x=x,
+        w1=w1,
+        w2=w2,
+        gating=gating,
+        topk=4,
+        renormalize=True,
+        act_fn="silu",
+    )
+
+    out_scatter = op_pallas(**kwargs, config=scatter_config)
+    out_sc = op_pallas(**kwargs, config=sc_config)
+
+    # The SparseCore path builds the same tables, so the output is
+    # bit-identical, not merely close.
+    torch.testing.assert_close(out_sc, out_scatter, atol=0, rtol=0)
+
+  @parameterized.product(
+      slab_scatter_case=((None, -1), ("scatter", 0), ("sc", 1)),
+      combine_gather_case=((None, -1), (False, 0), (True, 1)),
+  )
+  def test_config_round_trips_through_int_tuple(
+      self, slab_scatter_case, combine_gather_case
+  ):
+    slab_scatter, expected_scatter_code = slab_scatter_case
+    sc_combine_gather, expected_combine_code = combine_gather_case
+    op_pallas = torch_pallas_mosaic_tpu.PallasMosaicTpuFusedMoe
+    config = torch_pallas_mosaic_tpu.Config(
+        capacity=256,
+        block=64,
+        ragged_stride=2560,
+        rhs_qb=None,
+        sharded_plan=True,
+        slab_scatter=slab_scatter,
+        sc_combine_gather=sc_combine_gather,
+    )
+    parts = op_pallas.deconstruct_config(config)
+    assert parts is not None
+    self.assertLen(parts, 7)
+    self.assertTrue(all(isinstance(p, int) for p in parts))
+    self.assertEqual(parts[5], expected_scatter_code)
+    self.assertEqual(parts[6], expected_combine_code)
+    self.assertEqual(op_pallas.reconstruct_config(parts), config)
+
+  def test_five_and_six_field_tuple_compatibility(self):
+    op_pallas = torch_pallas_mosaic_tpu.PallasMosaicTpuFusedMoe
+    parts5 = op_pallas.deconstruct_config((128, None, None, None, False))
+    self.assertEqual(parts5, (128, -1, -1, -1, 0, -1, -1))
+    self.assertEqual(
+        op_pallas.reconstruct_config((128, -1, -1, -1, 0)),
+        torch_pallas_mosaic_tpu.Config(
+            capacity=128,
+            block=None,
+            ragged_stride=None,
+            rhs_qb=None,
+            sharded_plan=False,
+            slab_scatter=None,
+            sc_combine_gather=None,
+        ),
+    )
+    parts6 = op_pallas.deconstruct_config((128, None, None, None, False, "sc"))
+    self.assertEqual(parts6, (128, -1, -1, -1, 0, 1, -1))
+    self.assertEqual(
+        op_pallas.reconstruct_config((128, -1, -1, -1, 0, 1)),
+        torch_pallas_mosaic_tpu.Config(
+            capacity=128,
+            block=None,
+            ragged_stride=None,
+            rhs_qb=None,
+            sharded_plan=False,
+            slab_scatter="sc",
+            sc_combine_gather=None,
+        ),
+    )
+
+  def test_deconstruct_config_rejects_unknown_slab_scatter(self):
+    op_pallas = torch_pallas_mosaic_tpu.PallasMosaicTpuFusedMoe
+    with self.assertRaisesRegex(ValueError, "slab_scatter"):
+      op_pallas.deconstruct_config(
+          torch_pallas_mosaic_tpu.Config(slab_scatter="bogus")
+      )
+
   def test_fake_impl_symbolic_shapes(self):
     op_pallas = torch_pallas_mosaic_tpu.PallasMosaicTpuFusedMoe
 

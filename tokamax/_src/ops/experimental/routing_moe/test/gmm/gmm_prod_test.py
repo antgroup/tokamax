@@ -14,6 +14,8 @@
 # ==============================================================================
 """Production-shape numerics and benchmarks for routing_gmm."""
 
+import dataclasses
+
 from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -21,10 +23,14 @@ import jax
 from jax import sharding
 import jax.numpy as jnp
 import numpy as np
+from tokamax._src.ops.experimental.routing_moe.common import arg
+from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.common import out_format
 from tokamax._src.ops.experimental.routing_moe.gmm import kernel
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
+from tokamax._src.ops.experimental.routing_moe.gmm import spec as gmm_spec_lib
 from tokamax._src.ops.experimental.routing_moe.test.gmm import gmm_test_lib
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
@@ -55,6 +61,39 @@ _PREQUANT_PROD_CASES = tuple(
 )
 
 
+def _resolved_plan(
+    x: arg.ActivationWrapper[jax.Array],
+    w: arg.SingleWeightWrapper[jax.Array],
+    w2: arg.SingleWeightWrapper[jax.Array],
+    routing: helper_inputs.Routing,
+) -> gmm_plan.ResolvedGmmPlan:
+  """Resolves the default plan `routing_gmm` picks for these inputs."""
+  spec = gmm_spec_lib.RoutingGmmSpec(
+      x=x.spec,
+      w=w.spec,
+      w2=w2.spec,
+      gather=routing.gather.spec,
+      scatter=routing.scatter.spec,
+      num_global_groups=routing.group_sizes.size,
+      fuse_act="silu",
+      size_ep=1,
+      size_row_group=routing.row_group.size,
+  )
+  resolved_out_format = out_format.ResolvedActivationFormat.create(
+      None,
+      default_dtype=gmm_plan.inter_dtype(x.spec),
+      default_quant=out_format.ResolvedLaneStrided(
+          block_col_size=out_format.tile_size
+      ),
+  )
+  return gmm_plan.ResolvedGmmPlan.create(
+      None,
+      spec=spec,
+      out_format=resolved_out_format,
+      tpu_info=extended_tpu_info.get_extended_tpu_info(),
+  )
+
+
 class RoutingGmmProdTest(parameterized.TestCase):
 
   def setUp(self):
@@ -75,8 +114,8 @@ class RoutingGmmProdTest(parameterized.TestCase):
     actual = gmm_test_lib.to_large_layout(fused_out)[rows]
     expected = gmm_test_lib.to_large_layout(unfused_out)[rows]
     rtol = 5e-2
-    atol = max(8e-2, rtol * float(np.abs(expected).max()))
-    np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
+    atol = max(8e-2, rtol * float(jnp.abs(expected).max()))
+    helper_assert.assert_close(actual, expected, rtol=rtol, atol=atol)
     logging.info("gmm_only: %.1f us", gmm_only.profile(trace=False)[1])
     logging.info("unfused: %.1f us", unfused_us)
     logging.info("fused: %.1f us", fused_us)
@@ -153,7 +192,7 @@ class RoutingGmmProdTest(parameterized.TestCase):
       self, case_spec: helper_cases.Case
   ):
     """Times fused gather-gmm-gmm-scatter on bf16 vs per-row pre-quantized x."""
-    case = gmm_test_lib.GmmCase.make_case(case_spec, fused_up_and_down=True)
+    case = gmm_test_lib.GmmCase.make_case(case_spec)
     routing = case.routing
     kwargs = dict(
         w2=case.w2,
@@ -190,7 +229,7 @@ class RoutingGmmProdTest(parameterized.TestCase):
   @parameterized.product(case_spec=helper_cases.PROD_CASES)
   def test_gather_gmm_gmm_scatter(self, case_spec: helper_cases.Case):
     """Times gather, gate/up, down, and scatter in one call."""
-    case = gmm_test_lib.GmmCase.make_case(case_spec, fused_up_and_down=True)
+    case = gmm_test_lib.GmmCase.make_case(case_spec)
     routing = case.routing
     helper_util.log_expert_load(
         case_spec.name, routing.group_sizes, ep=case_spec.sharding.ep
@@ -272,7 +311,7 @@ class RoutingGmmProdTest(parameterized.TestCase):
         )
         out, latency[live_group_walk] = timed[live_group_walk].profile()
         outs[live_group_walk] = gmm_test_lib.to_large_layout(out)[written]
-      np.testing.assert_array_equal(outs[True], outs[False])
+      helper_assert.assert_bit_exact(outs[True], outs[False])
       logging.info(
           "%s %s: all groups %.1f us, live groups %.1f us",
           case_spec.name,
@@ -286,6 +325,97 @@ class RoutingGmmProdTest(parameterized.TestCase):
       # check uses the median of several runs rather than the profiled one.
       if case_spec.num_local_experts >= 512 and case_spec.num_tokens == 1:
         self.assertLess(timed[True].latency_us(), timed[False].latency_us())
+
+  @parameterized.product(num_tokens=[1, 8, 64])
+  def test_e4m3_scale_vs_f32_scale(self, num_tokens: int):
+    """Times NVFP4 weights with e4m3 + global scales vs folded f32 scales."""
+    shape = dataclasses.replace(
+        helper_shapes.QWEN_35_397B, w_dtype=None, has_shared_expert=False
+    )
+    case_name = f"qwen_35_397b_nvfp4_{num_tokens}"
+    case_spec = helper_cases.Case(case_name, shape, num_tokens)
+    helper_util.check_gmm_supported(
+        case_spec, w_dtype=jnp.float4_e2m1fn, weight_only=True
+    )
+    case = gmm_test_lib.GmmCase.make_case(case_spec)
+    routing = case.routing
+
+    def nvfp4(
+        w: arg.SingleWeightWrapper[jax.Array], fused_gate_up: bool
+    ) -> tuple[arg.SingleWeightWrapper[jax.Array], ...]:
+      q, scale, global_scale = helper_inputs.nvfp4_quantize(w.weight)
+      folded = scale.astype(jnp.float32).reshape(
+          scale.shape[0], -1, 1, scale.shape[-1]
+      ) * global_scale[:, None]
+      f32_scale = arg.SingleWeightWrapper.create(
+          q, folded, fused_gate_up=fused_gate_up
+      )
+      e4m3_scale = arg.SingleWeightWrapper.create(
+          q, scale, global_scale=global_scale, fused_gate_up=fused_gate_up
+      )
+      return f32_scale, e4m3_scale
+
+    w1_f32, w1_e4m3 = nvfp4(case.w1, True)
+    w2_f32, w2_e4m3 = nvfp4(case.w2, False)
+    kwargs = dict(
+        gather=routing.gather,
+        scatter=routing.scatter,
+        fuse_act="silu",
+        **routing.kernel_kwargs,
+    )
+    f32_scale = helper_util.Timed.create(
+        kernel.routing_gmm, case.x_compact, w1_f32, w2=w2_f32, **kwargs
+    )
+    e4m3_scale = helper_util.Timed.create(
+        kernel.routing_gmm, case.x_compact, w1_e4m3, w2=w2_e4m3, **kwargs
+    )
+    rows = routing.scattered_rows
+    expected, _ = f32_scale.profile()
+    actual, _ = e4m3_scale.profile()
+    helper_assert.assert_close(
+        gmm_test_lib.to_large_layout(actual)[rows],
+        gmm_test_lib.to_large_layout(expected)[rows],
+        rtol=5e-2,
+        atol=5e-2,
+    )
+    # Medians of several runs, not the single profiled run.
+    f32_us, e4m3_us = f32_scale.latency_us(), e4m3_scale.latency_us()
+    logging.info(
+        "%s: f32 scale %.1f us, e4m3 + global scale %.1f us (%.3fx)",
+        case_name,
+        f32_us,
+        e4m3_us,
+        e4m3_us / f32_us,
+    )
+
+    # Now use the same plan for both: the f32 run's resolved plan.
+    f32_plan = _resolved_plan(case.x_compact, w1_f32, w2_f32, routing)
+    e4m3_plan = _resolved_plan(case.x_compact, w1_e4m3, w2_e4m3, routing)
+    logging.info("%s: f32 plan %s", case_name, f32_plan)
+    logging.info("%s: e4m3 plan %s", case_name, e4m3_plan)
+    pinned = gmm_plan.RoutingGmmPlan(**{
+        f.name: getattr(f32_plan, f.name)
+        for f in dataclasses.fields(gmm_plan.RoutingGmmPlan)
+        if hasattr(f32_plan, f.name)
+    })
+    e4m3_pinned = helper_util.Timed.create(
+        kernel.routing_gmm,
+        case.x_compact,
+        w1_e4m3,
+        w2=w2_e4m3,
+        custom_plan=pinned,
+        **kwargs,
+    )
+    e4m3_pinned.profile()
+    e4m3_pinned_us = e4m3_pinned.latency_us()
+    logging.info(
+        "%s: pinned plan: f32 scale %.1f us, e4m3 + global scale %.1f us"
+        " (%.3fx)",
+        case_name,
+        f32_us,
+        e4m3_pinned_us,
+        e4m3_pinned_us / f32_us,
+    )
 
 
 class RemoteRoutingGmmProdTest(parameterized.TestCase):
@@ -349,10 +479,7 @@ class RemoteRoutingGmmProdTest(parameterized.TestCase):
     remote_out, remote_us = remote.profile()
     local_out, local_us = local.profile()
     # Bytes, not values: an fp8 scale chunk is f32 bits, some of them fp8 NaNs.
-    np.testing.assert_array_equal(
-        np.asarray(remote_out).view(np.uint8),
-        np.asarray(local_out).view(np.uint8),
-    )
+    helper_assert.assert_bit_exact(remote_out, local_out)
     kernel_us = local_kernel.profile(trace=False)[1]
     logging.info(
         "tokens=%d out=%s: local_total=%.0f us, local_kernel=%.0f us,"

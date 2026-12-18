@@ -34,6 +34,10 @@ from jaxlib.mlir.dialects import nvvm
 import numpy as np
 
 
+# Fallback for JAX < 0.12.2.
+RefUnion = pl.RefUnion if hasattr(pl, "RefUnion") else plgpu.RefUnion
+
+
 def num_bits(dtype: jax.typing.DTypeLike) -> int:
   fn = jnp.finfo if jnp.issubdtype(dtype, jnp.floating) else jnp.iinfo
   return fn(dtype).bits
@@ -139,6 +143,7 @@ def warp_map_when(
 
 
 warpgroup_barrier = plgpu.inline_mgpu()(lambda _: mgpu.warpgroup_barrier())
+warp_barrier = plgpu.inline_mgpu()(lambda _: mgpu.utils.warp_barrier())
 
 
 @plgpu.inline_mgpu()
@@ -192,7 +197,10 @@ def _bar_operation(
     args = [a.registers[()] for a in args]
     pred = None if predicate is None else args.pop()
     mgpu.utils.inline_ptx(
-        f"bar.{operation} {bar_id}, {num_threads};", *args, predicate=pred
+        f"bar.{operation} {bar_id}, {num_threads};",
+        *args,
+        predicate=pred,
+        convergent=True,
     )
 
   bar_op(*args)
@@ -377,10 +385,10 @@ def _get_smem_bytes(x: Any) -> int:
   if isinstance(x, (plgpu.Barrier, plgpu.ClusterBarrier)):
     return (n if isinstance(n := x.num_barriers, int) else math.prod(n)) * 8
 
-  if isinstance(x, plgpu.RefUnion):
+  if isinstance(x, RefUnion):
     if x.memory_space != plgpu.SMEM:
       return 0
-    is_ref_union = lambda y: isinstance(y, plgpu.RefUnion)
+    is_ref_union = lambda y: isinstance(y, RefUnion)
     return max(
         (
             sum(map(_get_smem_bytes, jax.tree.leaves(g, is_leaf=is_ref_union)))
@@ -408,7 +416,7 @@ def estimate_smem_bytes(
         plgpu.Barrier(num_barriers=2),  # cancel used barrier
     )
 
-  is_ref_union = lambda x: isinstance(x, plgpu.RefUnion)
+  is_ref_union = lambda x: isinstance(x, RefUnion)
   flat = jax.tree.leaves(scratch_types, is_leaf=is_ref_union)
   # TMEM allocation uses 4 bytes of SMEM to return the address.
   uses_tmem = any(getattr(x, "memory_space", None) == plgpu.TMEM for x in flat)

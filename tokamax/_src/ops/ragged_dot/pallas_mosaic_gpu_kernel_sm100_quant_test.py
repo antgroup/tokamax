@@ -14,12 +14,15 @@
 # ==============================================================================
 
 import dataclasses
+import functools
 from typing import cast, override
+from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import chex
 import jax
 import jax.numpy as jnp
+import pydantic
 import qwix
 from tokamax._src import gpu_utils
 from tokamax._src import mosaic_gpu as mgpu_lib
@@ -368,6 +371,132 @@ class PallasMosaicGpuKernelSm100FP8QuantTest(_Sm100QuantTestBase):
     )
     expected = test_base.ref(a, b, group_sizes)
     chex.assert_trees_all_close(actual, expected, atol=0.01, rtol=0.005)
+
+  @parameterized.product(
+      m=(512, 8192),
+      collective=(False, True),
+      dequant_warpgroups=(1, 2),
+  )
+  def test_dequant_warpgroups(self, m, collective, dequant_warpgroups):
+    # Both layouts issue the same MMAs in the same order, so every explicit
+    # layout must match the default for `m` bit for bit. 256 routed rows in an
+    # `m = 8192` buffer is a padded decode batch. `block_m=32` with
+    # `collective=True` covers `cluster_block_m = 64`.
+    num_groups, k, n = 8, 1024, 512
+    a, b, _ = self._create_inputs(
+        num_groups,
+        m,
+        k,
+        n,
+        jnp.bfloat16,
+        use_as_qarray=False,
+        quant_a_dtype=jnp.float8_e4m3fn,
+        a_tile_shape=(1, 512),
+        quant_b_dtype=jnp.int4,
+        b_tile_shape=(1, 512, 1),
+    )
+    group_sizes = jnp.array((34, 26, 27, 32, 31, 32, 33, 41), jnp.int32)
+    count = int(group_sizes.sum())
+    config = dataclasses.replace(
+        _CONFIG,
+        block_m=32 if collective else 16,
+        block_k=512,
+        collective=collective,
+    )
+    kernel = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel
+    expected = kernel(
+        a, b, group_sizes, jnp.bfloat16, config, test_base.relu
+    )
+    actual = kernel(
+        a,
+        b,
+        group_sizes,
+        jnp.bfloat16,
+        dataclasses.replace(config, dequant_warpgroups=dequant_warpgroups),
+        test_base.relu,
+    )
+    chex.assert_trees_all_equal(actual[:count], expected[:count])
+    reference = test_base.ref(a, b, group_sizes, test_base.relu)
+    chex.assert_trees_all_close(
+        actual[:count], reference[:count], atol=0.01, rtol=0.005
+    )
+
+  def _precomputed_group_info(self):
+    """Makes group info a constant, as if an earlier kernel had computed it."""
+    group_info_cls = pallas_mosaic_gpu.common.GroupInfo
+    create_aligned = group_info_cls.create_aligned
+
+    def create(*args, **kwargs):
+      with jax.ensure_compile_time_eval():
+        info = create_aligned(*args, **kwargs)
+        return group_info_cls(
+            *dataclasses.astuple(info),
+            precomputed_num_non_empty_blocks=info.num_non_empty_blocks,
+        )
+
+    return mock.patch.object(group_info_cls, "create_aligned", create)
+
+  @parameterized.parameters(False, True)
+  def test_pdl_weight_prefetch(self, collective):
+    num_groups, m, k, n = 8, 1024, 512, 2048
+    sub = 256
+    kwargs = dict(
+        random_groups=True,
+        quant_a_dtype=jnp.float8_e4m3fn,
+        a_tile_shape=(1, sub),
+        quant_b_dtype=jnp.int4,
+        b_tile_shape=(1, sub, 1),
+    )
+    a, w1, group_sizes = self._create_inputs(
+        num_groups, m, k, n, jnp.bfloat16, **kwargs
+    )
+    _, w2, _ = self._create_inputs(num_groups, m, n, k, jnp.bfloat16, **kwargs)
+    config = dataclasses.replace(
+        _CONFIG,
+        block_m=32 if collective else 16,
+        block_k=sub,
+        collective=collective,
+    )
+    kernel = sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel
+
+    def chain(a, w1, w2, pdl):
+      h = kernel(a, w1, group_sizes, jnp.bfloat16, config, test_base.relu)
+      # `lhs` of the second kernel is written by the kernel right before it.
+      h = qwix.quantize(
+          cast(jax.Array, h), jnp.float8_e4m3fn, tiled_axes={0: 1, 1: sub}
+      )
+      return kernel(
+          h, w2, group_sizes, jnp.bfloat16, config, pdl_weight_prefetch=pdl
+      )
+
+    count = int(group_sizes.sum())
+    with self._precomputed_group_info():
+      chain_pdl = jax.jit(functools.partial(chain, pdl=True))
+      chain_ref = jax.jit(functools.partial(chain, pdl=False))
+      for shift in range(8):
+        # New data in every call: a read of stale `lhs` shows up as a mismatch.
+        a_i = dataclasses.replace(a, qvalue=jnp.roll(a.qvalue, shift, axis=0))
+        chex.assert_trees_all_equal(
+            chain_pdl(a_i, w1, w2)[:count], chain_ref(a_i, w1, w2)[:count]
+        )
+
+  def test_pdl_weight_prefetch_needs_precomputed_group_info(self):
+    a, b, group_sizes = self._create_inputs(
+        8,
+        512,
+        256,
+        512,
+        jnp.bfloat16,
+        quant_a_dtype=jnp.float8_e4m3fn,
+        a_tile_shape=(1, 256),
+        quant_b_dtype=jnp.int4,
+        b_tile_shape=(1, 256, 1),
+    )
+    config = dataclasses.replace(_CONFIG, block_k=256)
+    with self.assertRaisesRegex(NotImplementedError, "group info"):
+      sm100_quant_x8.ragged_dot_gpu_quant_x8_blackwell_kernel(
+          a, b, group_sizes, jnp.bfloat16, config, pdl_weight_prefetch=True
+      )
 
   def _offline_permute_inputs(self, m=512):
     num_groups, k, n = 8, 1024, 512
@@ -976,6 +1105,73 @@ class PallasMosaicGpuKernelSm100Bf16I8QuantTest(parameterized.TestCase):
     chex.assert_trees_all_close(
         actual[:count], expected[:count], atol=0.01, rtol=0.005
     )
+
+
+class SelectKernelConfigTest(parameterized.TestCase):
+  """Tests the SM100 x8 kernel's warpgroup layout selection."""
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="small_m",
+          m=4096,
+          cluster_block_m=32,
+          dequant_warpgroups=None,
+          expected=sm100_quant_x8.DECODE_CONFIG,
+      ),
+      dict(
+          testcase_name="small_m_wide_acc",
+          m=4096,
+          cluster_block_m=64,
+          dequant_warpgroups=None,
+          expected=sm100_quant_x8.DECODE_WIDE_ACC_CONFIG,
+      ),
+      dict(
+          testcase_name="small_m_explicit_wide_acc",
+          m=4096,
+          cluster_block_m=64,
+          dequant_warpgroups=2,
+          expected=sm100_quant_x8.DECODE_WIDE_ACC_CONFIG,
+      ),
+      dict(
+          testcase_name="large_m",
+          m=8192,
+          cluster_block_m=64,
+          dequant_warpgroups=None,
+          expected=sm100_quant_x8.PREFILL_CONFIG,
+      ),
+      dict(
+          testcase_name="large_m_two_dequant_warpgroups",
+          m=8192,
+          cluster_block_m=32,
+          dequant_warpgroups=2,
+          expected=sm100_quant_x8.DECODE_CONFIG,
+      ),
+      dict(
+          testcase_name="large_m_two_dequant_warpgroups_wide_acc",
+          m=8192,
+          cluster_block_m=64,
+          dequant_warpgroups=2,
+          expected=sm100_quant_x8.DECODE_WIDE_ACC_CONFIG,
+      ),
+      dict(
+          testcase_name="small_m_one_dequant_warpgroup",
+          m=4096,
+          cluster_block_m=32,
+          dequant_warpgroups=1,
+          expected=sm100_quant_x8.PREFILL_CONFIG,
+      ),
+  )
+  def test_select_kernel_config(
+      self, m, cluster_block_m, dequant_warpgroups, expected
+  ):
+    actual = sm100_quant_x8._select_kernel_config(  # pylint: disable=protected-access
+        m, cluster_block_m, dequant_warpgroups
+    )
+    self.assertIs(actual, expected)
+
+  def test_invalid_dequant_warpgroups(self):
+    with self.assertRaises(pydantic.ValidationError):
+      dataclasses.replace(_CONFIG, dequant_warpgroups=3)
 
 
 if __name__ == "__main__":

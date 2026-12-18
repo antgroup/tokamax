@@ -185,6 +185,7 @@ class ServingConfigs:
   dtype_q: jnp.dtype
   dtype_kv: jnp.dtype
   dtype_out: jnp.dtype
+  dtype_softmax_acc: jnp.dtype | None = None
   per_token_scale: bool | None = None
   per_token_scale_dtype: jnp.dtype | None = None
   scale_q: int | float | None = None
@@ -200,6 +201,7 @@ class ServingConfigs:
   return_lse: bool = False
   skip_kv_update: bool = False
   quantize_p: bool = False
+  has_page_bitmask: bool = False
 
   @property
   def matmuls_are_8bit(self) -> bool:
@@ -273,6 +275,29 @@ class LayoutConfig:
   per_token_scale_dtype: jnp.dtype | None = None
   _num_lanes: int | None = None
   _num_sublanes: int | None = None
+  _dtype_softmax_acc: jnp.dtype | None = None
+
+  def __post_init__(self) -> None:
+    if self._dtype_softmax_acc is not None:
+      acc_dtype = jnp.dtype(self._dtype_softmax_acc)
+      if not jnp.issubdtype(acc_dtype, jnp.floating):
+        raise ValueError(
+            f"Expected floating-point softmax_acc_dtype, got {acc_dtype}."
+        )
+      min_bits = max(
+          utils.get_dtype_bits(self.dtype_q),
+          utils.get_dtype_bits(self.dtype_out),
+      )
+      if utils.get_dtype_bits(acc_dtype) < min_bits:
+        raise ValueError(
+            f"Expected softmax_acc_dtype ({acc_dtype}) to be at least as wide"
+            f" as dtype_q ({self.dtype_q}) and dtype_out ({self.dtype_out})."
+        )
+      if jnp.promote_types(self.dtype_out, acc_dtype) != acc_dtype:
+        raise ValueError(
+            f"Expected softmax_acc_dtype ({acc_dtype}) to be able to represent"
+            f" all values of dtype_out ({self.dtype_out})."
+        )
 
   @classmethod
   def from_configs(
@@ -296,6 +321,7 @@ class LayoutConfig:
         per_token_scale_dtype=serve.per_token_scale_dtype,
         _num_lanes=num_lanes,
         _num_sublanes=num_sublanes,
+        _dtype_softmax_acc=serve.dtype_softmax_acc,
     )
 
   @property
@@ -315,8 +341,16 @@ class LayoutConfig:
     return pltpu.get_tpu_info().num_sublanes
 
   @property
-  def softmax_dtype(self) -> jnp.dtype:
+  def score_dtype(self) -> jnp.dtype:
     return jnp.dtype(self.dtype_out)
+
+  @property
+  def softmax_acc_dtype(self) -> jnp.dtype:
+    return jnp.dtype(
+        self._dtype_softmax_acc
+        if self._dtype_softmax_acc is not None
+        else self.dtype_out
+    )
 
   @property
   def packing_q(self) -> int:
@@ -442,7 +476,7 @@ class LayoutConfig:
 
   @property
   def lse_bytes_per_token(self) -> int:
-    lse_dtype_bits = utils.get_dtype_bits(self.softmax_dtype)
+    lse_dtype_bits = utils.get_dtype_bits(self.softmax_acc_dtype)
     return int(self.aligned_num_q_heads * self.num_lanes * lse_dtype_bits) >> 3
 
   @property
@@ -644,6 +678,15 @@ class RpaConfigs:
     return pl.cdiv(self.block.bkv_sz, self.serve.page_size)
 
   @property
+  def page_bitmask_vmem_shape(self) -> tuple[int, int, int]:
+    """VMEM slot shape `[batch, num_sublanes, num_lanes]` for page bitmasks.
+
+    Row 0 of each batch lane's sublane tile holds the `bkv_p <= num_lanes` page
+    words of the lane's current KV tile.
+    """
+    return (self.batch_size, self.layout.num_sublanes, self.layout.num_lanes)
+
+  @property
   def bkv_p_cache(self) -> int:
     if self.mode == RpaCase.PREFILL:
       return 0
@@ -668,6 +711,30 @@ class RpaConfigs:
     return self.mode == RpaCase.DECODE
 
   @property
+  def enable_interior_step(self) -> bool:
+    """Whether the pipeline dispatches interior (unmasked) steps separately."""
+    return (
+        self.mode != RpaCase.DECODE
+        and self.block.bq_sz > 1
+        and not self.serve.has_page_bitmask
+    )
+
+  @property
+  def use_fp8_p_scaling(self) -> bool:
+    """Whether to scale softmax P and l by 256x before casting P to FP8."""
+    kv_dtype = jnp.dtype(self.serve.dtype_kv)
+    return (
+        self.serve.quantize_p
+        # Per-token scaling multiplies p by v_scale before the FP8 cast in
+        # pv_step, where a 256x factor could overflow.
+        and not self.serve.per_token_scale
+        and jnp.issubdtype(kv_dtype, jnp.floating)
+        and kv_dtype.itemsize == 1
+        # Excludes float8_e4m3fnuz (max 240).
+        and float(jnp.finfo(kv_dtype).max) >= 256.0
+    )
+
+  @property
   def use_base2_softmax(self) -> bool:
     """Whether the online softmax runs in base 2 (exp2, m in base 2).
 
@@ -682,6 +749,11 @@ class RpaConfigs:
   def softmax_log_scale(self) -> float:
     """Factor from natural-log units to the online softmax's units."""
     return math.log2(math.e) if self.use_base2_softmax else 1.0
+
+  @property
+  def fp8_p_scale(self) -> float:
+    """Scale factor on softmax P and l (256.0 when scaled, else 1.0)."""
+    return 256.0 if self.use_fp8_p_scaling else 1.0
 
   @property
   def score_scale(self) -> float:
@@ -791,6 +863,7 @@ class RpaConfigs:
       cu_q_lens: jax.Array,
       distribution: jax.Array,
       attention_sink: jax.Array | None = None,
+      page_bitmask: jax.Array | None = None,
   ):
     """Validate inputs to the RPA kernel statically."""
     layout = self.layout
@@ -915,7 +988,40 @@ class RpaConfigs:
 
     bkv_sz = self.block.bkv_sz
     page_size = self.serve.page_size
+    # Tokens map to pages and page offsets by shifting and masking with
+    # page_size_log2, which is exact only for power-of-2 page sizes.
+    if page_size & (page_size - 1):
+      raise NotImplementedError(
+          f"BatchedRPA expects a power-of-2 page size, got {page_size=}."
+      )
     if bkv_sz % page_size != 0:
       raise NotImplementedError(
           f"BatchedRPA expects {bkv_sz=} to be aligned to {page_size=}."
       )
+
+    if page_bitmask is not None:
+      if not self.serve.has_page_bitmask:
+        raise ValueError("page_bitmask requires has_page_bitmask=True.")
+      if not self.model.causal:
+        raise ValueError("page_bitmask requires use_causal_mask=True.")
+      if (
+          self.model.sliding_window is not None
+          or self.serve.attention_scope != AttentionScope.FULL
+      ):
+        raise NotImplementedError(
+            "page_bitmask only supports AttentionScope.FULL without a sliding"
+            " window."
+        )
+      if page_bitmask.dtype != jnp.int32:
+        raise ValueError(f"Expected {page_bitmask.dtype=} to be int32.")
+      if page_bitmask.shape != page_indices.shape:
+        raise ValueError(
+            f"Expected {page_bitmask.shape=} to equal {page_indices.shape=}."
+        )
+      if self.bkv_p > self.layout.num_lanes:
+        raise NotImplementedError(
+            f"page_bitmask supports at most {self.layout.num_lanes} pages per"
+            f" KV tile, got {self.bkv_p=}."
+        )
+    elif self.serve.has_page_bitmask:
+      raise ValueError("has_page_bitmask=True requires page_bitmask.")

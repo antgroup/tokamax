@@ -404,6 +404,7 @@ def _legacy_invoke(op, config, arguments):
           strict=True,
       ):
         opts[n] = _take(x, order)
+      labels = None
       if not cp:
         positive = packed_ids > 0
         starts = positive & (
@@ -435,7 +436,7 @@ def _legacy_invoke(op, config, arguments):
       y, state = inner(**opts)
       y = _take(y, inverse)
       y = jnp.where(valid[None, ..., None], y, 0)
-      if state is not None:
+      if state is not None and labels is not None:
         logical = (
             jnp.zeros((batch, capacity) + state.shape[2:], state.dtype)
             if params["initial_state"] is None

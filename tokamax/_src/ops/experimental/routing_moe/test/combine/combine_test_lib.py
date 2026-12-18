@@ -19,10 +19,10 @@ from typing import Self
 
 import jax
 import jax.numpy as jnp
-from tokamax._src import test_utils
+from tokamax._src.ops.experimental.routing_moe.combine import plan as plan_lib
 from tokamax._src.ops.experimental.routing_moe.common import arg
-from tokamax._src.ops.experimental.routing_moe.common import layout_util
 from tokamax._src.ops.experimental.routing_moe.common import out_format as out_format_lib
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_cases
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_reference
@@ -33,19 +33,8 @@ def poison_invalid_rows(
     packed: arg.ActivationWrapper[jax.Array], valid: jax.Array
 ) -> arg.ActivationWrapper[jax.Array]:
   """Fills rows where `valid` is False with all-1s (NaN) bit patterns."""
-  dtype = packed.data.dtype
-  if not jnp.issubdtype(dtype, jnp.floating):
-    raise ValueError(f"NaN poisoning requires floating dtype, got {dtype}.")
-  if valid.ndim != 1 or valid.shape[0] != packed.data.shape[0]:
-    raise ValueError(
-        f"valid must have shape ({packed.data.shape[0]},), got {valid.shape}."
-    )
-  uint_dtype = layout_util.get_uint_dtype(dtype.itemsize)
-  raw = jax.lax.bitcast_convert_type(packed.data, uint_dtype)
-  nan_bits = jnp.asarray(jnp.iinfo(uint_dtype).max, dtype=uint_dtype)
-  poisoned = jnp.where(valid[:, None, None, None], raw, nan_bits)
   return dataclasses.replace(
-      packed, data=jax.lax.bitcast_convert_type(poisoned, dtype)
+      packed, data=helper_inputs.poison_inactive_rows(packed.data, valid)
   )
 
 
@@ -104,7 +93,11 @@ class ReduceCase:
     valid = self.local_weights.reshape(-1) != 0
     return poison_invalid_rows(self.rows_clean_compact, valid)
 
-  def expected(self, out_dtype: jax.typing.DTypeLike) -> jax.Array:
+  def expected(
+      self,
+      out_dtype: jax.typing.DTypeLike,
+      plan: plan_lib.OutputReducePlan | None = None,
+  ) -> jax.Array:
     """Computes the reference weighted top-k sum in `out_dtype`."""
     return helper_reference.reference_output_reduce_unpack(
         self.rows_compact,
@@ -113,15 +106,17 @@ class ReduceCase:
         self.group_offset,
         self.num_local_experts,
         out_dtype=out_dtype,
+        plan=plan,
     )
 
-  def assert_close(self, actual: jax.Array) -> None:
+  def assert_close(
+      self,
+      actual: jax.Array,
+      plan: plan_lib.OutputReducePlan | None = None,
+  ) -> None:
     """Asserts that `actual` has no NaNs and matches `expected(actual.dtype)`."""
     assert not bool(jnp.isnan(actual).any())
-    expected = self.expected(actual.dtype)
-    rtol = 2e-2
-    atol = rtol * max(float(jnp.abs(expected).max()), 1e-3)
-    test_utils.assert_trees_all_close(actual, expected, atol=atol, rtol=rtol)
+    helper_assert.assert_bit_exact(actual, self.expected(actual.dtype, plan))
 
   @classmethod
   def make_case(

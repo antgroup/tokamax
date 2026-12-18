@@ -197,13 +197,23 @@ def forward(
     bias = jnp.pad(
         bias.reshape(heads, key_dim), ((0, 0), (0, kp - key_dim))
     ).reshape(-1)
+  if max_num_segments is None:
+    raise ValueError(
+        "`max_num_segments` is required when `segment_ids` is provided "
+        "without `initial_state`."
+    )
+  if max_num_segments <= 0:
+    raise ValueError("`max_num_segments` must be positive.")
   capacity = min(max_num_segments, tokens)
   if sorted_segments:
     _check_sorted_segments(segment_ids, max_num_segments)
+    valid_ids = jnp.where(
+        (segment_ids > 0) & (segment_ids <= max_num_segments), segment_ids, 0
+    )
     ids = (
-        segment_ids
+        valid_ids
         if max_num_segments <= tokens
-        else _canonical_segments(segment_ids)
+        else _canonical_segments(valid_ids)
     )
     permutation = inverse = ordered = None
   else:
@@ -215,11 +225,18 @@ def forward(
     capacity = tokens
 
   def run(reorder):
-    args = (q, k, v, g, beta.transpose(1, 2, 0))
+    q_in, k_in, v_in, g_in, beta_in = (q, k, v, g, beta.transpose(1, 2, 0))
     if reorder:
-      args = tuple(_take_tokens(x, permutation) for x in args)
+      q_in, k_in, v_in, g_in, beta_in = (
+          _take_tokens(x, permutation)
+          for x in (q_in, k_in, v_in, g_in, beta_in)
+      )
     result = compact_forward._chunk_kda_fwd_native_segids_impl(
-        *args,
+        q_in,
+        k_in,
+        v_in,
+        g_in,
+        beta_in,
         ids,
         initial_state=None,
         output_final_state=False,

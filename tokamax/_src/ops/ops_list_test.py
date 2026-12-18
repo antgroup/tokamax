@@ -22,15 +22,7 @@ from absl.testing import absltest
 from tokamax._src.ops import ops_list
 
 
-def _find_tokamax_root() -> pathlib.Path:
-  real_path = pathlib.Path(__file__)
-  for parent_dir in (real_path, *real_path.parents):
-    if parent_dir.name == "tokamax" and (parent_dir / "_src" / "ops").is_dir():
-      return parent_dir
-  return pathlib.Path(__file__).parents[2]
-
-
-_TOKAMAX_ROOT = _find_tokamax_root()
+_TOKAMAX_ROOT = pathlib.Path(__file__).parents[2]
 _NON_OP_ALLOWLIST = frozenset(("experimental", "__pycache__", "testdata"))
 
 
@@ -449,8 +441,7 @@ class OpsListTest(absltest.TestCase):
           f"Impl names must be unique within op '{op_entry.name}'",
       )
       for name in (op_entry.name, *impl_names):
-        self.assertIsInstance(name, str)
-        self.assertTrue(name and name == name.strip())
+        self.assertEqual(name, name.strip())
 
     for bad_name in ("", cast(Any, None)):
       with self.subTest(bad_name=bad_name):
@@ -497,6 +488,46 @@ class OpsListTest(absltest.TestCase):
             ),
             f"kernel_dir '{kernel_dir}' on op '{op.name}' has no python files",
         )
+
+  def test_dependent_platforms_validation(self):
+    op = ops_list.Op(
+        name="foo",
+        apis=(),
+        impls=(),
+        dependent_platforms=frozenset({ops_list.Platform.TPU}),
+    )
+    self.assertEqual(op.dependent_platforms, frozenset({ops_list.Platform.TPU}))
+    with self.assertRaisesRegex(ValueError, "invalid dependent_platforms"):
+      ops_list.Op(
+          name="foo",
+          apis=(),
+          impls=(),
+          dependent_platforms=frozenset({ops_list.Platform.CPU}),
+      )
+
+  def test_impl_kernel_platforms(self):
+    self.assertEqual(
+        ops_list.Impl(
+            name="xla", backend=ops_list.XLA, module="_src/ops/a/base.py"
+        ).kernel_platforms,
+        frozenset(),
+    )
+    self.assertEqual(
+        ops_list.Impl(
+            name="mosaic_tpu",
+            backend=ops_list.MOSAIC_TPU,
+            module="_src/ops/a/pallas_mosaic_tpu.py",
+        ).kernel_platforms,
+        frozenset({ops_list.Platform.TPU}),
+    )
+    self.assertEqual(
+        ops_list.Impl(
+            name="triton",
+            backend=ops_list.TRITON,
+            module="_src/ops/a/triton.py",
+        ).kernel_platforms,
+        frozenset({ops_list.Platform.GPU}),
+    )
 
   def test_experimental_ops_and_impl_modules_consistency(self):
     for op in ops_list.OPS:

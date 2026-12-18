@@ -258,14 +258,48 @@ class ConfigBatchingTest(parameterized.TestCase):
     cfg = _create_config(num_tokens=128, hidden_size=4096, topk=10)
     self.assertEqual(cfg.plan.acc_dtype, jnp.bfloat16)
 
-  def test_unsupported_acc_dtype_raises(self):
+  def test_float32_acc_dtype_is_kept(self):
     plan = plan_lib.OutputReducePlan(acc_dtype=jnp.float32)
-    with self.assertRaisesRegex(NotImplementedError, "Only bfloat16 acc_dtype"):
+    cfg = _create_config(num_tokens=128, hidden_size=4096, topk=10, plan=plan)
+    self.assertEqual(cfg.plan.acc_dtype, jnp.float32)
+    self.assertEqual(cfg.acc_packing, 1)
+    self.assertEqual(cfg.acc_chunks, 32)
+    self.assertLessEqual(cfg.vmem_allocation, _vmem_budget(cfg))
+
+  def test_unsupported_acc_dtype_raises(self):
+    plan = plan_lib.OutputReducePlan(acc_dtype=jnp.float16)
+    with self.assertRaisesRegex(
+        ValueError, "acc_dtype must be bfloat16 or float32"
+    ):
       _create_config(num_tokens=128, hidden_size=4096, topk=10, plan=plan)
 
   def test_smem_over_budget_raises(self):
     with self.assertRaisesRegex(ValueError, "SMEM allocation"):
       _create_config(num_tokens=16, hidden_size=256, topk=3200)
+
+  def test_padded_128_aligned_hidden_size(self):
+    cfg_bf16 = _create_config(num_tokens=32, hidden_size=128, topk=4)
+    self.assertEqual(cfg_bf16.acc_chunks, 1)
+    self.assertEqual(cfg_bf16.stride, 1)
+
+    cfg_384 = _create_config(num_tokens=32, hidden_size=384, topk=4)
+    self.assertEqual(cfg_384.acc_chunks, 2)
+
+    fp8_spec = _spec(32, 128, 4, in_dtype=jnp.float8_e4m3fn)
+    tpu_info = extended_tpu_info.ExtendedTpuInfo.from_chip(
+        pltpu.ChipVersion.TPU_7X
+    )
+    fp8_plan = plan_lib.ResolvedOutputReducePlan.create(
+        None, spec=fp8_spec, tpu_info=tpu_info
+    )
+    cfg_fp8 = config.Config.create(
+        spec=fp8_spec, plan=fp8_plan, tpu_info=tpu_info
+    )
+    self.assertEqual(cfg_fp8.acc_chunks, 2)
+
+  def test_unaligned_hidden_size_raises(self):
+    with self.assertRaisesRegex(ValueError, "multiple of 128"):
+      _create_config(num_tokens=16, hidden_size=192, topk=4)
 
 
 class SpecTest(parameterized.TestCase):

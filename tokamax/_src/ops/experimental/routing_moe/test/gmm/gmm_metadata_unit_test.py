@@ -18,10 +18,10 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
-import numpy as np
 from tokamax._src.ops.experimental.routing_moe.common import extended_tpu_info
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan
 from tokamax._src.ops.experimental.routing_moe.test.gmm import gmm_metadata_test_lib
+from tokamax._src.ops.experimental.routing_moe.test.helper import helper_assert
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_inputs
 from tokamax._src.ops.experimental.routing_moe.test.helper import helper_util
 
@@ -83,7 +83,7 @@ class MetadataUnitTest(parameterized.TestCase):
     actual = gmm_metadata_test_lib.fill_metadata(routing, cfg)
     expected = gmm_metadata_test_lib.expected_metadata(routing, cfg.plan.tile_m)
     self.assertLess(len(actual), cfg.max_num_gm)
-    np.testing.assert_array_equal(actual, expected)
+    helper_assert.assert_bit_exact(actual, expected)
 
   @parameterized.named_parameters(
       # 512 global groups and 10 routed rows per token; a shard gets on average
@@ -153,7 +153,7 @@ class MetadataUnitTest(parameterized.TestCase):
     )
     actual = gmm_metadata_test_lib.fill_metadata(routing, cfg)
     expected = gmm_metadata_test_lib.expected_metadata(routing, cfg.plan.tile_m)
-    np.testing.assert_array_equal(actual, expected)
+    helper_assert.assert_bit_exact(actual, expected)
 
   def test_empty_routing_falls_back_to_sorted_metadata(self):
     routing = helper_inputs.Routing.make_routing(
@@ -175,6 +175,36 @@ class MetadataUnitTest(parameterized.TestCase):
     self.assertFalse(cfg.plan.live_group_walk)
     actual = gmm_metadata_test_lib.fill_metadata(routing, cfg)
     self.assertEqual(actual.shape, (0, 3))
+
+  @parameterized.named_parameters(
+      dict(testcase_name="none_offset", offset=None),
+      dict(testcase_name="scalar_uint32_offset", offset=4),
+  )
+  def test_group_offset_normalization(self, offset: int | None):
+    group_offset = 0 if offset is None else offset
+    topk_indices = jnp.asarray([0, 1, 4, 4, 7, 12], dtype=jnp.int32).reshape(
+        -1, 1
+    )
+    routing = helper_inputs.Routing.make_routing(
+        topk_indices,
+        16,
+        group_offset=group_offset,
+        num_local_experts=4,
+    )
+    cfg = gmm_metadata_test_lib.make_gmm_config(
+        num_rows=topk_indices.size,
+        num_global_groups=16,
+        num_local_groups=4,
+        size_k=512,
+        size_n=512,
+        custom_plan=gmm_plan.RoutingGmmPlan(live_group_walk=True),
+    )
+    offset_arg = None if offset is None else jnp.uint32(offset)
+    actual = gmm_metadata_test_lib.fill_metadata(
+        routing, cfg, group_offset=offset_arg
+    )
+    expected = gmm_metadata_test_lib.expected_metadata(routing, cfg.plan.tile_m)
+    helper_assert.assert_bit_exact(actual, expected)
 
 
 if __name__ == "__main__":

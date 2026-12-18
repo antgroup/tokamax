@@ -45,11 +45,12 @@ def to_compact_shape(
   assert len(large_shape) == 2
   rows, cols = large_shape
   packing = 4 // jnp.dtype(dtype).itemsize
-  assert cols % (packing * lanes) == 0, (
-      f"cols ({cols}) must be a positive multiple of packing * lanes"
-      f" ({packing * lanes})."
-  )
-  return (rows, cols // (packing * lanes), packing, lanes)
+  assert (
+      cols % lanes == 0
+  ), f"cols ({cols}) must be a multiple of lanes ({lanes})."
+  chunk_cols = packing * lanes
+  chunks = (cols + chunk_cols - 1) // chunk_cols
+  return (rows, chunks, packing, lanes)
 
 
 def to_large_shape(compact_shape: Sequence[int]) -> tuple[int, int]:
@@ -87,15 +88,15 @@ def load_compact_to_large(
     vmem: hijax.TransformedRef, real_cols: int
 ) -> jax.Array:
   """Strided load a compact layout VMEM into large layout VREG."""
-
   dtype = vmem.dtype
   itemsize = dtype.itemsize
   uint_dtype = get_uint_dtype(itemsize)
-  stride, packing, lanes = vmem.shape[1:]
+  stride, packing, lanes = map(int, vmem.shape[1:])
+  num_chunks = to_compact_shape((1, real_cols), dtype, lanes=lanes)[1]
   words = vmem.bitcast(jnp.uint32).reshape(-1, lanes)
 
   chunks = []
-  for c in range(real_cols // (packing * lanes)):
+  for c in range(num_chunks):
     packed = words[c::stride]
     if packing > 1:
       unpacked_list = []
@@ -110,25 +111,34 @@ def load_compact_to_large(
         unpacked_list.append(unpacked_shifted.astype(uint_dtype))
       packed = jnp.concat(unpacked_list, axis=-1)
     chunks.append(pltpu.bitcast(packed, dtype))
-  return jnp.concat(chunks, axis=-1)
+  return jnp.concat(chunks, axis=-1)[:, :real_cols]
 
 
 def store_large_to_compact(vmem: hijax.TransformedRef, vreg: jax.Array) -> None:
   """Strided store a large layout VREG into compact layout VMEM."""
-
   dtype = vmem.dtype
-  # TODO: Support use case where VREG is in different bitwidth.
-  assert vmem.dtype == vreg.dtype
+  is_f32_to_bf16 = vreg.dtype == jnp.float32 and dtype == jnp.bfloat16
+  if vreg.dtype != dtype and not is_f32_to_bf16:
+    raise NotImplementedError(
+        "store_large_to_compact only supports matching dtypes or"
+        f" float32 -> bfloat16. Got {vreg.dtype} -> {dtype}."
+    )
   itemsize = dtype.itemsize
   uint_dtype = get_uint_dtype(itemsize)
-  stride, packing, lanes = vmem.shape[1:]
+  stride, packing, lanes = map(int, vmem.shape[1:])
+  blocks = to_compact_shape(vreg.shape, dtype, lanes=lanes)[1]
+  pad_cols = blocks * packing * lanes - vreg.shape[-1]
+  vreg = jnp.pad(vreg, ((0, 0), (0, pad_cols)))
   words = vmem.bitcast(jnp.uint32).reshape(-1, lanes)
-  blocks = vreg.shape[-1] // (lanes * packing)
 
-  chunks = jnp.split(vreg, blocks, axis=-1)
-  for i in range(blocks):
-    packed_u32 = pltpu.bitcast(chunks[i], jnp.uint32)
-    if packing > 1:
+  for i, chunk in enumerate(jnp.split(vreg, blocks, axis=-1)):
+    if is_f32_to_bf16:
+      # Pack directly from f32 to avoid an astype + shift + repack round-trip.
+      words[i::stride] = pltpu.pack_elementwise(
+          jnp.split(chunk, packing, axis=-1), packed_dtype=dtype
+      )
+    elif packing > 1:
+      packed_u32 = pltpu.bitcast(chunk, jnp.uint32)
       for p in range(packing):
         shift = p * (itemsize * 8)
         shifted_u32 = jnp.bitwise_right_shift(packed_u32, shift)
@@ -136,11 +146,9 @@ def store_large_to_compact(vmem: hijax.TransformedRef, vreg: jax.Array) -> None:
             jnp.split(shifted_u32, packing, axis=-1),
             packed_dtype=uint_dtype,
         )
-        words[i + p * stride :: stride * packing] = pltpu.bitcast(
-            repacked, jnp.uint32
-        )
+        words[i + p * stride :: stride * packing] = repacked
     else:
-      words[i::stride] = packed_u32
+      words[i::stride] = pltpu.bitcast(chunk, jnp.uint32)
 
 
 def large_interleave_lane(
